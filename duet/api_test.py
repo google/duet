@@ -668,7 +668,7 @@ class TestScope:
                 raise Fail()
 
         with pytest.raises(Fail):
-            duet.run(duet.pmap_async, func, [0, 1])
+            duet.pmap(func, [0, 1])
         assert len(caught) == 1
         assert isinstance(caught[0], duet.ScopeExit)
 
