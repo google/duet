@@ -913,6 +913,263 @@ class TestScope:
         assert [type(e) for e in errors] == [duet.CancelledError]
         assert [type(e) for e in task_errors] == [duet.ScopeExit]
 
+    def test_cancel_from_own_block_without_await_or_tasks(self) -> None:
+        """Cancelling a scope with no await or spawned tasks raises at scope exit."""
+        after_scope = False
+
+        async def main() -> None:
+            nonlocal after_scope
+            with pytest.raises(duet.CancelledError):
+                async with duet.new_scope() as scope:
+                    scope.cancel()
+            # CancelledError must not leak to subsequent awaits outside the scope.
+            await duet.completed_future(None)
+            after_scope = True
+
+        duet.run(main)
+        assert after_scope
+
+        # Also verify CancelledError is raised (not dropped) when nothing follows the scope.
+        async def main_no_following_await() -> None:
+            async with duet.new_scope() as scope:
+                scope.cancel()
+
+        with pytest.raises(duet.CancelledError):
+            duet.run(main_no_following_await)
+
+    def test_cancel_from_own_block_then_raise_with_tasks(self) -> None:
+        """A pending scope.cancel() must not interrupt error cleanup or mask the error."""
+        events: List[str] = []
+
+        async def task() -> None:
+            try:
+                await duet.AwaitableFuture()  # Never completes.
+            except duet.ScopeExit:
+                events.append("task_interrupted")
+                await duet.completed_future(None)
+                events.append("task_cleanup_done")
+                raise
+
+        async def main() -> None:
+            with pytest.raises(Fail):
+                async with duet.new_scope() as scope:
+                    scope.spawn(task)
+                    await duet.completed_future(None)  # Let task start waiting.
+                    scope.cancel()
+                    raise Fail()
+            events.append("after_scope")
+            assert impl.current_task().interruptible
+            # Sleep verifies task is still interruptible and no CancelledError leaked.
+            await duet.sleep(0.01)
+            events.append("after_sleep")
+
+        duet.run(main)
+        assert events == ["task_interrupted", "task_cleanup_done", "after_scope", "after_sleep"]
+
+    def test_cancel_from_own_block_then_raise_without_tasks(self) -> None:
+        """A pending scope.cancel() is discarded on error exit even with no spawned tasks."""
+        completed = False
+
+        async def main() -> None:
+            nonlocal completed
+            with pytest.raises(Fail):
+                async with duet.new_scope() as scope:
+                    scope.cancel()
+                    raise Fail()
+            await duet.completed_future(None)
+            completed = True
+
+        duet.run(main)
+        assert completed
+
+    @pytest.mark.parametrize("spawn_in_inner", [False, True])
+    def test_outer_cancel_preserved_when_inner_scope_raises(self, spawn_in_inner: bool) -> None:
+        """An outer scope's pending cancel is preserved when an inner scope exits with an error."""
+        events: List[str] = []
+
+        async def child() -> None:
+            try:
+                await duet.AwaitableFuture()
+            except duet.ScopeExit:
+                await duet.completed_future(None)
+                events.append("child_done")
+                raise
+
+        async def main() -> None:
+            async with duet.new_scope() as outer:
+                with pytest.raises(Fail):
+                    async with duet.new_scope() as inner:
+                        if spawn_in_inner:
+                            inner.spawn(child)
+                            await duet.completed_future(None)
+                        outer.cancel()
+                        raise Fail()
+                events.append("after_inner")
+                assert impl.current_task().interruptible
+                await duet.AwaitableFuture()  # Should be interrupted by outer.cancel().
+
+        errors = run_with_hang_guard(main)
+        assert [type(e) for e in errors] == [duet.CancelledError]
+        expected = ["child_done", "after_inner"] if spawn_in_inner else ["after_inner"]
+        assert events == expected
+
+    def test_pending_keyboard_interrupt_reposted_when_scope_raises(self) -> None:
+        """A pending KeyboardInterrupt is not lost when a scope exits via another error."""
+        events: List[str] = []
+
+        async def child() -> None:
+            try:
+                await duet.AwaitableFuture()
+            except duet.ScopeExit:
+                await duet.completed_future(None)
+                events.append("child_done")
+                raise
+
+        async def main() -> None:
+            with pytest.raises(Fail):
+                async with duet.new_scope() as scope:
+                    scope.spawn(child)
+                    await duet.completed_future(None)
+                    impl.current_task().interrupt(KeyboardInterrupt())
+                    raise Fail()
+            events.append("after_scope")
+            await duet.completed_future(None)
+            events.append("unreachable")
+
+        with pytest.raises(KeyboardInterrupt):
+            duet.run(main)
+        assert events == ["child_done", "after_scope"]
+
+    @pytest.mark.parametrize("with_task", [False, True])
+    def test_cancel_after_scope_exited_does_not_interrupt_outer_scope(
+        self, with_task: bool
+    ) -> None:
+        """Calling cancel() on an already-exited scope is a no-op."""
+        completed = False
+
+        async def child() -> None:
+            await duet.completed_future(None)
+
+        async def main() -> None:
+            nonlocal completed
+            inner_ready: duet.AwaitableFuture[duet.Scope] = duet.AwaitableFuture()
+            inner_exited: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+            async def late_canceller() -> None:
+                inner = await inner_ready
+                await inner_exited
+                inner.cancel()
+
+            async with duet.new_scope() as outer:
+                outer.spawn(late_canceller)
+                async with duet.new_scope() as inner:
+                    inner_ready.set_result(inner)
+                    if with_task:
+                        inner.spawn(child)
+                # Direct post-exit cancel on the same task must be a no-op.
+                inner.cancel()
+                # Cross-task post-exit cancel must also be a no-op.
+                inner_exited.set_result(None)
+                await duet.sleep(0.02)
+                completed = True
+
+        duet.run(main)
+        assert completed
+
+    def test_cancel_during_error_cleanup_does_not_leak(self) -> None:
+        """Calling scope.cancel() while the scope is cleaning up an error does not leak."""
+        completed = False
+
+        async def main() -> None:
+            nonlocal completed
+            async with duet.new_scope():
+                with pytest.raises(Fail):
+                    async with duet.new_scope() as inner:
+
+                        async def child() -> None:
+                            try:
+                                await duet.AwaitableFuture()
+                            finally:
+                                inner.cancel()
+
+                        inner.spawn(child)
+                        await duet.completed_future(None)
+                        raise Fail()
+                await duet.sleep(0.02)
+                completed = True
+
+        duet.run(main)
+        assert completed
+
+    def test_cancel_while_exiting_with_no_remaining_tasks_does_not_raise(self) -> None:
+        """Cancelling a scope in __aexit__ after its last task finished is a no-op."""
+        completed = False
+
+        async def main() -> None:
+            nonlocal completed
+            inner_ready: duet.AwaitableFuture[duet.Scope] = duet.AwaitableFuture()
+            go_canceller: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+            async def child() -> None:
+                return
+
+            async def canceller() -> None:
+                inner = await inner_ready
+                await go_canceller
+                # ReadySet order was [child, canceller, main_task], so child has
+                # already completed while main_task is still in inner.__aexit__.
+                assert inner._exiting and not inner._exited and not inner._tasks
+                inner.cancel()
+
+            async with duet.new_scope() as outer:
+                outer.spawn(canceller)
+                await duet.completed_future(None)
+                async with duet.new_scope() as inner:
+                    inner_ready.set_result(inner)
+                    await duet.completed_future(None)
+                    inner.spawn(child)
+                    go_canceller.set_result(None)
+                # inner exited cleanly without CancelledError; outer must stay unaffected.
+                await duet.sleep(0.02)
+                completed = True
+
+        duet.run(main)
+        assert completed
+
+    def test_cancel_while_exiting_with_active_task_still_cancels(self) -> None:
+        """Cancelling a scope in __aexit__ while background tasks are still running cancels it."""
+        task_errors: List[BaseException] = []
+
+        async def main() -> None:
+            child_started: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+            inner_ready: duet.AwaitableFuture[duet.Scope] = duet.AwaitableFuture()
+
+            async def child() -> None:
+                child_started.set_result(None)
+                try:
+                    await duet.AwaitableFuture()  # Never completes.
+                except BaseException as e:
+                    task_errors.append(e)
+                    raise
+
+            async def canceller() -> None:
+                inner = await inner_ready
+                await child_started
+                # Let main_task exit inner's block and enter inner.__aexit__ (finish_tasks).
+                await duet.completed_future(None)
+                assert inner._exiting and not inner._exited and inner._tasks
+                inner.cancel()
+
+            async with duet.new_scope() as outer:
+                outer.spawn(canceller)
+                with pytest.raises(duet.CancelledError):
+                    async with duet.new_scope() as inner:
+                        inner_ready.set_result(inner)
+                        inner.spawn(child)
+
+        duet.run(main)
+        assert [type(e) for e in task_errors] == [duet.ScopeExit]
+
 
 @pytest.mark.skipif(
     sys.version_info >= (3, 8), reason="inapplicable for python 3.8+ (can be removed)"

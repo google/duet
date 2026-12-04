@@ -339,10 +339,10 @@ async def new_scope(
 
     async def finish_tasks():
         while True:
-            await impl.any_ready(tasks)
             tasks.intersection_update(scheduler.active_tasks)
             if not tasks:
                 break
+            await impl.any_ready(tasks)
 
     if timeout is not None:
         if deadline is None:
@@ -354,20 +354,45 @@ async def new_scope(
         main_task.push_deadline(deadline, scope._timeout_error)
     try:
         yield scope
-        if scope._spawned:
+        scope._exiting = True
+        interrupt = main_task.take_interrupt()
+        if interrupt is not None:
+            raise interrupt
+        if tasks:
             await finish_tasks()
     except BaseException:
-        # Interrupt remaining tasks.
-        if scope._spawned:
-            for task in tasks:
-                if not task.done:
-                    task.interrupt(ScopeExit())
-            # Finish remaining tasks while ignoring further interrupts.
-            main_task.interruptible = False
-            await finish_tasks()
-            main_task.interruptible = True
-        raise
+        scope._exited = True
+        # Take any already-pending interrupt on main_task so it doesn't abort
+        # uninterruptible cleanup or leak out of this scope. Discard interrupts
+        # owned by this scope; preserve KeyboardInterrupt and outer interrupts.
+        pending = main_task.take_interrupt()
+        if pending is scope._cancelled_error or pending is scope._timeout_error:
+            pending = None
+        try:
+            # Interrupt remaining tasks.
+            if tasks:
+                for task in tasks:
+                    if not task.done:
+                        task.interrupt(ScopeExit())
+                # Finish remaining tasks while ignoring further interrupts.
+                was_interruptible = main_task.interruptible
+                main_task.interruptible = False
+                try:
+                    await finish_tasks()
+                finally:
+                    main_task.interruptible = was_interruptible
+            raise
+        finally:
+            if pending is not None:
+                if isinstance(pending, KeyboardInterrupt):
+                    scheduler.repost_interrupt()
+                else:
+                    main_task.interrupt(pending)
     finally:
+        scope._exited = True
+        # Clear any cancel from this scope that raced in right before setting
+        # _exited = True (e.g. from another thread after finish_tasks returned).
+        main_task.discard_interrupt(scope._cancelled_error)
         if deadline is not None:
             main_task.pop_deadline()
 
@@ -381,15 +406,18 @@ class Scope:
         self._main_task = main_task
         self._scheduler = scheduler
         self._tasks = tasks
-        self._spawned = False
+        self._exiting = False
+        self._exited = False
         self._timeout_error = TimeoutError()
+        self._cancelled_error = CancelledError()
 
     def cancel(self) -> None:
-        self._main_task.interrupt(CancelledError())
+        if self._exited or (self._exiting and all(t.done for t in list(self._tasks))):
+            return
+        self._main_task.interrupt(self._cancelled_error)
 
     def spawn(self, func: Callable[..., Awaitable[Any]], *args, **kwds) -> None:
         """Starts a background task that will run the given function."""
-        self._spawned = True
         task = self._scheduler.spawn(self._run(func, *args, **kwds), main_task=self._main_task)
         self._tasks.add(task)
 

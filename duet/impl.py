@@ -105,9 +105,8 @@ class Task(Generic[T]):
         if self._state == TaskState.WAITING:
             self._ready_future.result()
         try:
-            if self._interrupt:
-                interrupt = self._interrupt
-                self._interrupt = None
+            interrupt = self.take_interrupt()
+            if interrupt is not None:
                 f = self._generator.throw(interrupt)
             else:
                 f = next(self._generator)
@@ -170,6 +169,19 @@ class Task(Generic[T]):
         self._interrupt = error
         self._wake()
         return True
+
+    def take_interrupt(self) -> Optional[BaseException]:
+        """Clears and returns any pending interrupt on this task."""
+        interrupt = self._interrupt
+        self._interrupt = None
+        return interrupt
+
+    def discard_interrupt(self, error: BaseException) -> bool:
+        """Clears a pending interrupt if it is the exact given error instance."""
+        if self._interrupt is error:
+            self._interrupt = None
+            return True
+        return False
 
     def _wake(self) -> None:
         """Makes the task ready to advance, cancelling the future it is waiting for."""
