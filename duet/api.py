@@ -46,7 +46,7 @@ U = TypeVar("U")
 
 
 class ScopeExit(BaseException):
-    """Raised in a background task when the scope is exiting due to an error."""
+    """Raised in tasks when their scope is exiting due to an error."""
 
 
 def run(func: Callable[..., Awaitable[T]], *args, **kwds) -> T:
@@ -322,10 +322,12 @@ async def new_scope(
     this block we can then spawn new asynchronous tasks which will run in the
     background, and the block will only exit when all spawned tasks are done.
     If an error is raised by the code in the block itself or by any of the
-    spawned tasks, all other background tasks will be interrupted and the block
-    will raise an error. Background tasks are interrupted by raising `ScopeExit`,
-    which is a `BaseException` and should not be swallowed, similar to other
-    base exceptions like `KeyboardInterrupt`.
+    spawned tasks, all other tasks (including the main block, if a background
+    task failed) will be interrupted by raising `ScopeExit`, which is a
+    `BaseException` and should not be swallowed, similar to other base
+    exceptions like `KeyboardInterrupt`. When a background task fails with an
+    `Exception`, the block unwinds via `ScopeExit` and the original error is
+    raised from the `async with` statement once all tasks have finished.
 
     Args:
         deadline: Absolute time in epoch seconds when the scope should exit.
@@ -358,15 +360,25 @@ async def new_scope(
         interrupt = main_task.take_interrupt()
         if interrupt is not None:
             raise interrupt
+        if scope._error is not None:
+            # A spawned task failed, but the block exited normally (e.g. ScopeExit
+            # was swallowed, or another interrupt won the slot and was caught).
+            # Raise _error_exit to cancel remaining tasks and raise the original
+            # error below.
+            raise scope._error_exit
         if tasks:
             await finish_tasks()
-    except BaseException:
+    except BaseException as exc:
         scope._exited = True
         # Take any already-pending interrupt on main_task so it doesn't abort
         # uninterruptible cleanup or leak out of this scope. Discard interrupts
         # owned by this scope; preserve KeyboardInterrupt and outer interrupts.
         pending = main_task.take_interrupt()
-        if pending is scope._cancelled_error or pending is scope._timeout_error:
+        if (
+            pending is scope._cancelled_error
+            or pending is scope._timeout_error
+            or pending is scope._error_exit
+        ):
             pending = None
         try:
             # Interrupt remaining tasks.
@@ -381,6 +393,9 @@ async def new_scope(
                     await finish_tasks()
                 finally:
                     main_task.interruptible = was_interruptible
+            if exc is scope._error_exit and scope._error is not None:
+                # Preserve any explicit __cause__ while suppressing the internal ScopeExit.
+                raise scope._error from scope._error.__cause__
             raise
         finally:
             if pending is not None:
@@ -390,6 +405,8 @@ async def new_scope(
                     main_task.interrupt(pending)
     finally:
         scope._exited = True
+        scope._error = None
+        scope._error_exit.__traceback__ = None
         # Clear any cancel from this scope that raced in right before setting
         # _exited = True (e.g. from another thread after finish_tasks returned).
         main_task.discard_interrupt(scope._cancelled_error)
@@ -410,6 +427,8 @@ class Scope:
         self._exited = False
         self._timeout_error = TimeoutError()
         self._cancelled_error = CancelledError()
+        self._error: Optional[Exception] = None
+        self._error_exit = ScopeExit()
 
     def cancel(self) -> None:
         if self._exited or (self._exiting and all(t.done for t in list(self._tasks))):
@@ -425,6 +444,10 @@ class Scope:
         task = impl.current_task()
         try:
             await func(*args, **kwds)
+        except Exception as e:
+            if self._error is None:
+                self._error = e
+            raise self._error_exit from None
         finally:
             self._tasks.discard(task)
 
