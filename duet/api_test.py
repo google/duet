@@ -955,17 +955,16 @@ class TestScope:
     @duet.sync
     async def test_scope_timeout_cancels_all_subtasks(self):
         futures = []
-        task_timeouts = []
+        task_errors = []
 
         async def task():
             try:
                 f = duet.AwaitableFuture()
                 futures.append(f)
                 await f
-            except TimeoutError:
-                task_timeouts.append(True)
-            else:
-                task_timeouts.append(False)
+            except BaseException as e:
+                task_errors.append(type(e))
+                raise
 
         start = time.time()
         with pytest.raises(TimeoutError):
@@ -974,8 +973,103 @@ class TestScope:
                 scope.spawn(task)
                 await duet.AwaitableFuture()
         assert abs((time.time() - start) - 0.5) < 0.2
-        assert task_timeouts == [True, True]
+        assert task_errors == [duet.ScopeExit, duet.ScopeExit]
         assert all(f.cancelled() for f in futures)
+
+    def test_scope_timeout_unwinds_subtask_catching_timeout_and_exception(self) -> None:
+        """Subtasks catching TimeoutError or Exception cannot swallow a scope timeout."""
+        caught: List[type] = []
+
+        async def retry_on_exception() -> None:
+            try:
+                while True:
+                    try:
+                        await duet.AwaitableFuture()
+                    except Exception:  # pylint: disable=broad-except
+                        continue
+            except BaseException as e:
+                caught.append(type(e))
+                raise
+
+        async def retry_on_timeout() -> None:
+            try:
+                while True:
+                    try:
+                        await duet.AwaitableFuture()
+                    except TimeoutError:
+                        continue
+            except BaseException as e:
+                caught.append(type(e))
+                raise
+
+        async def main() -> None:
+            async with duet.new_scope(timeout=0.05) as scope:
+                scope.spawn(retry_on_exception)
+                scope.spawn(retry_on_timeout)
+                await duet.AwaitableFuture()
+
+        assert [type(e) for e in run_with_hang_guard(main)] == [TimeoutError]
+        assert caught == [duet.ScopeExit, duet.ScopeExit]
+
+    def test_scope_timeout_does_not_interrupt_subtask_cleanup_after_other_error(self) -> None:
+        """A scope's deadline does not fire in a subtask's finally after another error."""
+        cleanup_completed = False
+
+        async def bg() -> None:
+            nonlocal cleanup_completed
+            try:
+                await duet.AwaitableFuture()
+            finally:
+                await duet.sleep(0.1)
+                cleanup_completed = True
+
+        async def main() -> None:
+            async with duet.new_scope(timeout=0.05) as scope:
+                scope.spawn(bg)
+                await duet.completed_future(None)
+                raise Fail()
+
+        assert [type(e) for e in run_with_hang_guard(main)] == [Fail]
+        assert cleanup_completed
+
+    def test_caught_timeout_in_block_does_not_cancel_subtasks(self) -> None:
+        """Catching TimeoutError in the block leaves subtasks running, like CancelledError."""
+        subtask_done = False
+
+        async def bg() -> None:
+            nonlocal subtask_done
+            await duet.sleep(0.1)
+            subtask_done = True
+
+        async def main() -> None:
+            async with duet.new_scope(timeout=0.05) as scope:
+                scope.spawn(bg)
+                try:
+                    await duet.AwaitableFuture()
+                except TimeoutError:
+                    pass
+
+        assert not run_with_hang_guard(main)
+        assert subtask_done
+
+    def test_scope_timeout_interrupts_subtask_sleep(self) -> None:
+        """A scope timeout interrupts a subtask sleeping with a longer timeout."""
+        caught: List[type] = []
+
+        async def bg() -> None:
+            try:
+                await duet.sleep(10)
+            except BaseException as e:
+                caught.append(type(e))
+                raise
+
+        async def main() -> None:
+            async with duet.new_scope(timeout=0.05) as scope:
+                scope.spawn(bg)
+                await duet.AwaitableFuture()
+
+        assert [type(e) for e in run_with_hang_guard(main)] == [TimeoutError]
+        assert caught == [duet.ScopeExit]
 
     @duet.sync
     async def test_cancel(self):
@@ -1056,11 +1150,7 @@ class TestScope:
             try:
                 await duet.AwaitableFuture()
             finally:
-                # Absorb the inner scope's 0.05s timeout, then wait for sibling's sleep.
-                try:
-                    await release
-                except TimeoutError:
-                    await release
+                await release
 
         async def sibling() -> None:
             await duet.sleep(0.15)
@@ -1078,7 +1168,7 @@ class TestScope:
                 outer.spawn(sibling)
                 with pytest.raises(Fail):
                     # Outer 0.08s deadline expires while main_task is uninterruptible
-                    # waiting for bg() to finish, after bg()'s 0.05s deadline already fired.
+                    # waiting for bg() to finish.
                     async with duet.timeout_scope(0.08):
                         async with duet.new_scope(timeout=0.05) as inner:
                             inner.spawn(bg)

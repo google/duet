@@ -68,9 +68,6 @@ class Task(Generic[T]):
         self._generator = awaitable.__await__()  # Returns coroutine generator.
         if isinstance(awaitable, Coroutine):
             awaitable.cr_frame.f_locals.setdefault(LOCALS_TASK_SCHEDULER, scheduler)
-        if main_task and main_task.deadline_entry is not None:
-            entry = main_task.deadline_entry
-            self.push_deadline(deadline=entry.deadline, timeout_error=entry.timeout_error)
 
     def _check_state(self, expected_state: TaskState) -> None:
         if self._state != expected_state:
@@ -153,10 +150,6 @@ class Task(Generic[T]):
     def pop_deadline(self) -> None:
         entry = self._deadlines.pop(-1)
         self.scheduler.remove_deadline(entry)
-
-    @property
-    def deadline_entry(self) -> Optional["DeadlineEntry"]:
-        return self._deadlines[-1] if self._deadlines else None
 
     def interrupt(self, error: BaseException) -> bool:
         """Interrupts this task with error, if it can be interrupted now.

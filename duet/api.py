@@ -328,6 +328,9 @@ async def new_scope(
     exceptions like `KeyboardInterrupt`. When a background task fails with an
     `Exception`, the block unwinds via `ScopeExit` and the original error is
     raised from the `async with` statement once all tasks have finished.
+    Similarly, `scope.cancel()` and scope timeouts/deadlines deliver
+    `CancelledError` or `TimeoutError` to the main block, and spawned tasks are
+    interrupted with `ScopeExit` as the scope unwinds.
 
     Args:
         deadline: Absolute time in epoch seconds when the scope should exit.
