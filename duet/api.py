@@ -318,25 +318,101 @@ async def new_scope(
 
         https://trio.readthedocs.io/en/latest/reference-core.html#nurseries-and-spawning
 
-    We define the lifetime of a scope using an `async with` statement. Inside
-    this block we can then spawn new asynchronous tasks which will run in the
-    background, and the block will only exit when all spawned tasks are done.
-    If an error is raised by the code in the block itself or by any of the
-    spawned tasks, all other tasks (including the main block, if a background
-    task failed) will be interrupted by raising `ScopeExit`, which is a
-    `BaseException` and should not be swallowed, similar to other base
-    exceptions like `KeyboardInterrupt`. When a background task fails with an
-    `Exception`, the block unwinds via `ScopeExit` and the original error is
-    raised from the `async with` statement once all tasks have finished.
-    Similarly, `scope.cancel()` and scope timeouts/deadlines deliver
-    `CancelledError` or `TimeoutError` to the main block, and spawned tasks are
-    interrupted with `ScopeExit` as the scope unwinds.
+    The lifetime of a scope is defined by an `async with` block. Tasks started
+    with `scope.spawn(...)` run in the background, and the `async with`
+    statement never exits until every spawned task has finished. Whenever a
+    scope exits with an exception—for any reason below—all remaining spawned
+    tasks are interrupted with `duet.ScopeExit` and awaited before the exception
+    propagates out of `async with`.
+
+    Exceptions, cancellation, and timeouts:
+        - Main block error: Stops remaining spawned tasks and re-raises the
+          exception from `async with`.
+        - Background task error: If a spawned task fails with an `Exception`,
+          the main block is interrupted with `ScopeExit` (so `except Exception:`
+          and retry loops inside the block do not catch it). Once all tasks have
+          finished, the original `Exception` is raised from the `async with`
+          that spawned the task (passing through any inner scopes as
+          `ScopeExit`). Even if the main block has no further `await`s or
+          catches `ScopeExit`, the original error is still raised on exit.
+          Non-`Exception` `BaseException`s (such as `KeyboardInterrupt`)
+          propagate directly.
+        - Cancellation (`scope.cancel()`): Can be called from anywhere (the main
+          block, a background task, a callback, or another thread). Raises
+          `duet.CancelledError` asynchronously in the main block (not
+          synchronously at the `cancel()` call); spawned tasks receive
+          `ScopeExit` when the scope exits. Calling `cancel()` once a scope has
+          exited, started error teardown, or finished its block with no active
+          background tasks left is a no-op. Catching `CancelledError` (or
+          `Exception`) inside the block consumes the cancellation and leaves
+          background tasks running.
+        - Timeout: When the deadline expires, raises `TimeoutError` at an
+          `await` in the main block (if the block finishes without awaiting
+          after the deadline passes, it exits normally). Spawned tasks receive
+          `ScopeExit`, not `TimeoutError`. Catching `TimeoutError` (or
+          `Exception`) inside the block consumes the timeout and leaves
+          background tasks running.
+        - `KeyboardInterrupt`: On the main thread, Ctrl-C while executing task
+          code raises `KeyboardInterrupt` immediately as usual; while waiting at
+          an `await`, it raises `KeyboardInterrupt` in an active task. If it
+          arrives while scopes are finishing background tasks during error
+          cleanup, it is preserved and delivered afterward (or raised when
+          `duet.run()` returns).
+        - Concurrent errors: A scope raises a single exception (not an
+          `ExceptionGroup`), generally the first observed. An exception raised
+          by the main block (or in `finally:`) takes precedence over a
+          background error or a simultaneous cancel/timeout of the same scope;
+          an outer scope's cancel/timeout or a `KeyboardInterrupt` is preserved.
+
+    Interrupt model:
+        - Duet interrupts (`CancelledError`, `TimeoutError`, and `ScopeExit`) do
+          not preempt synchronous code. They are raised at the current or next
+          `await` (calling `.cancel()` on the awaited future), or as the scope
+          block exits if it hits no further `await`. (`KeyboardInterrupt` from
+          Ctrl-C can still interrupt synchronous task code directly.)
+        - Interrupts are one-shot, not sticky: once delivered, subsequent
+          `await`s in `finally:` or `except:` blocks run normally without
+          needing a shield.
+        - `duet.CancelledError` (alias of `concurrent.futures.CancelledError`)
+          and `TimeoutError` subclass `Exception`, so `except Exception:`
+          catches them. `duet.ScopeExit` and `KeyboardInterrupt` subclass
+          `BaseException`, so `except Exception:` does not.
+
+    Best practices:
+        - Catch `CancelledError`, `TimeoutError`, and background task errors
+          outside the `async with` scope block, once all spawned tasks have
+          stopped and the original exception is raised.
+        - Never swallow `ScopeExit` (avoid bare `except:` or
+          `except BaseException:`, or always re-raise); swallowing it in a
+          background task can hang the scope.
+        - Avoid swallowing `CancelledError` or `TimeoutError` in broad
+          `except Exception:` handlers (especially retry loops): catch specific
+          exception types, or explicitly re-raise
+          `(duet.CancelledError, TimeoutError)`. Note that catching
+          `TimeoutError` around an inner timeout scope can also catch an earlier
+          outer deadline's `TimeoutError`.
+        - Put cleanup in `finally:` or `async with` and bound async cleanup that
+          might hang (e.g. with a short `timeout_scope`). Avoid raising new
+          exceptions from `finally:`, as they replace the original error.
+        - Forward cancellation across RPC, stream, or thread boundaries on any
+          abnormal exit (`finally:` or `except BaseException:`), not only on
+          `CancelledError`, because spawned tasks exit with `ScopeExit` and
+          scopes may also exit with `TimeoutError` or `KeyboardInterrupt`.
+        - Isolate optional or best-effort background tasks by catching specific
+          expected exceptions inside the task function.
+        - To abort the main block immediately, `raise duet.CancelledError()`
+          rather than calling `scope.cancel()`. To stop helper background tasks
+          early once you have a result—without risking swallowing an external
+          `scope.cancel()`—raise a private sentinel exception and catch it
+          outside the scope.
+        - Explicitly close async generators that hold a `new_scope()` across
+          `yield` (e.g. with `contextlib.aclosing`) when stopping early.
 
     Args:
         deadline: Absolute time in epoch seconds when the scope should exit.
         timeout: Time in seconds from now when the scope should exit. If both
-            deadline and timeout are given, the actual deadline will be
-            whichever one will elapse first.
+            deadline and timeout are given, the earlier one applies. An inner
+            scope cannot extend an enclosing scope's deadline.
     """
     main_task = impl.current_task()
     scheduler = main_task.scheduler
