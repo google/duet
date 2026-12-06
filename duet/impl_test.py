@@ -99,21 +99,27 @@ class FakeClockScheduler(impl.Scheduler):
 
 
 class TestSchedulerDeadlines:
-    def test_child_task_close_invalidates_inherited_deadline(self) -> None:
+    def test_child_task_does_not_inherit_deadline(self) -> None:
         scheduler = FakeClockScheduler(now=100.0)
+        release: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        deadlines_while_running: List[int] = []
 
         async def child() -> None:
-            await duet.completed_future(None)
+            await release
 
         async def main() -> None:
             async with duet.new_scope(timeout=10.0) as scope:
                 scope.spawn(child)
                 scope.spawn(child)
+                await duet.completed_future(None)
+                deadlines_while_running.append(scheduler._valid_deadlines)
+                release.set_result(None)
 
         scheduler.spawn(main())
         while scheduler.active_tasks:
             scheduler.tick()
 
+        assert deadlines_while_running == [1]
         assert scheduler.get_next_deadline() is None
         assert not scheduler._deadlines
         assert scheduler._valid_deadlines == 0
