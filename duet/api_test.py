@@ -672,6 +672,257 @@ class TestScope:
         assert len(caught) == 1
         assert isinstance(caught[0], duet.ScopeExit)
 
+    @pytest.mark.parametrize("wait", ["future", "nested_scope"])
+    def test_task_error_bypasses_except_exception_in_block(self, wait: str) -> None:
+        """A failed task unwinds the block with ScopeExit and raises its error at scope exit."""
+        caught: List[BaseException] = []
+        after_except = False
+        raised = Fail("from child")
+
+        async def fail() -> None:
+            await duet.completed_future(None)
+            raise raised
+
+        async def main() -> None:
+            nonlocal after_except
+            async with duet.new_scope() as scope:
+                scope.spawn(fail)
+                try:
+                    if wait == "future":
+                        await duet.AwaitableFuture()  # Never completes.
+                    else:
+                        await duet.sleep(10)
+                except Exception as e:
+                    caught.append(e)
+                after_except = True
+
+        with pytest.raises(Fail) as exc_info:
+            duet.run(main)
+        assert exc_info.value is raised
+        assert exc_info.value.__suppress_context__
+        assert caught == []
+        assert not after_except
+
+    def test_task_error_unwinds_retry_loop_in_block(self) -> None:
+        """A try/except Exception retry loop in the block cannot swallow a task error and hang."""
+
+        async def fail() -> None:
+            await duet.completed_future(None)
+            raise Fail()
+
+        async def main() -> None:
+            async with duet.new_scope() as scope:
+                scope.spawn(fail)
+                while True:
+                    try:
+                        await duet.AwaitableFuture()  # Never completes.
+                    except Exception:
+                        continue
+
+        errors = run_with_hang_guard(main)
+        assert [type(e) for e in errors] == [Fail]
+
+    def test_task_error_interrupts_siblings_immediately_despite_except_exception(self) -> None:
+        """Sibling tasks are interrupted immediately even when the block catches Exception."""
+        caught: List[BaseException] = []
+
+        async def fail() -> None:
+            await duet.completed_future(None)
+            raise Fail()
+
+        async def sleep() -> None:
+            try:
+                await duet.sleep(10)
+            except BaseException as e:
+                caught.append(e)
+                raise
+
+        async def main() -> None:
+            async with duet.new_scope() as scope:
+                scope.spawn(fail)
+                scope.spawn(sleep)
+                try:
+                    await duet.AwaitableFuture()  # Never completes.
+                except Exception:
+                    pass
+                await duet.sleep(10)
+
+        start = time.time()
+        with pytest.raises(Fail):
+            duet.run(main)
+        assert [type(e) for e in caught] == [duet.ScopeExit]
+        assert time.time() - start < 0.5
+
+    def test_nested_scope_does_not_unwrap_outer_task_error(self) -> None:
+        """An outer scope's task error unwinds through an inner scope without early unwrapping."""
+        inner_caught = False
+        outer_block_caught = False
+        inner_bg_errors: List[BaseException] = []
+
+        async def outer_fail() -> None:
+            await duet.completed_future(None)
+            await duet.completed_future(None)
+            raise Fail()
+
+        async def inner_bg() -> None:
+            try:
+                await duet.AwaitableFuture()
+            except BaseException as e:
+                inner_bg_errors.append(e)
+                raise
+
+        async def main() -> None:
+            nonlocal inner_caught, outer_block_caught
+            async with duet.new_scope() as outer:
+                outer.spawn(outer_fail)
+                try:
+                    async with duet.new_scope() as inner:
+                        inner.spawn(inner_bg)
+                        try:
+                            await duet.AwaitableFuture()
+                        except Exception:
+                            inner_caught = True
+                except Exception:
+                    outer_block_caught = True
+
+        with pytest.raises(Fail):
+            duet.run(main)
+        assert not inner_caught
+        assert not outer_block_caught
+        assert [type(e) for e in inner_bg_errors] == [duet.ScopeExit]
+
+    def test_outer_block_can_catch_inner_scope_task_error(self) -> None:
+        """An inner scope unwraps its own failed task's error at the inner scope boundary."""
+
+        async def fail() -> None:
+            await duet.completed_future(None)
+            raise Fail()
+
+        async def main() -> str:
+            async with duet.new_scope():
+                with pytest.raises(Fail):
+                    async with duet.new_scope() as inner:
+                        inner.spawn(fail)
+                        await duet.AwaitableFuture()
+                return "recovered"
+
+        assert duet.run(main) == "recovered"
+
+    def test_task_error_raised_if_scope_exit_swallowed_in_block(self) -> None:
+        """Even if the block catches ScopeExit and exits normally, the task error is raised."""
+        sibling_errors: List[BaseException] = []
+
+        async def fail() -> None:
+            await duet.completed_future(None)
+            raise Fail()
+
+        async def sibling() -> None:
+            try:
+                await duet.sleep(10)
+            except BaseException as e:
+                sibling_errors.append(e)
+                raise
+
+        async def main() -> None:
+            async with duet.new_scope() as scope:
+                scope.spawn(fail)
+                scope.spawn(sibling)
+                try:
+                    await duet.AwaitableFuture()
+                except duet.ScopeExit:
+                    pass
+
+        with pytest.raises(Fail):
+            duet.run(main)
+        assert [type(e) for e in sibling_errors] == [duet.ScopeExit]
+
+    def test_task_error_preserves_explicit_cause(self) -> None:
+        """Unwrapping a background task's error preserves its explicit __cause__."""
+
+        async def fail() -> None:
+            await duet.completed_future(None)
+            raise ValueError("wrapped") from KeyError("root")
+
+        async def main() -> None:
+            async with duet.new_scope() as scope:
+                scope.spawn(fail)
+                await duet.AwaitableFuture()
+
+        with pytest.raises(ValueError, match="wrapped") as exc_info:
+            duet.run(main)
+        assert isinstance(exc_info.value.__cause__, KeyError)
+        assert exc_info.value.__suppress_context__
+
+    def test_caught_keyboard_interrupt_from_task_not_reraised(self) -> None:
+        """Only Exceptions use ScopeExit unwrapping; a handled BaseException is not re-raised."""
+
+        async def interrupt() -> None:
+            await duet.completed_future(None)
+            raise KeyboardInterrupt()
+
+        async def main() -> str:
+            async with duet.new_scope() as scope:
+                scope.spawn(interrupt)
+                try:
+                    await duet.AwaitableFuture()  # Never completes.
+                except KeyboardInterrupt:
+                    pass
+            return "done"
+
+        assert duet.run(main) == "done"
+
+    def test_scope_clears_error_reference_on_exit(self) -> None:
+        """Scope clears references to the failed task's error when exiting."""
+        scopes: List[duet.Scope] = []
+
+        async def fail() -> None:
+            await duet.completed_future(None)
+            raise Fail()
+
+        async def main() -> None:
+            async with duet.new_scope() as scope:
+                scopes.append(scope)
+                scope.spawn(fail)
+                await duet.AwaitableFuture()
+
+        with pytest.raises(Fail):
+            duet.run(main)
+        assert scopes[0]._error is None
+        assert scopes[0]._error_exit.__traceback__ is None
+
+    def test_task_error_during_inner_cleanup_raised_on_outer_exit(self) -> None:
+        """An outer task error while an inner scope cleans up is still raised."""
+        inner_cleaning_up: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        outer_failed: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+        async def fail_outer() -> None:
+            await inner_cleaning_up
+            try:
+                raise Fail()
+            finally:
+                outer_failed.set_result(None)
+
+        async def inner_child() -> None:
+            try:
+                await duet.AwaitableFuture()
+            finally:
+                inner_cleaning_up.set_result(None)
+                await outer_failed
+
+        async def main() -> None:
+            async with duet.new_scope() as outer:
+                outer.spawn(fail_outer)
+                try:
+                    async with duet.new_scope() as inner:
+                        inner.spawn(inner_child)
+                        await duet.completed_future(None)
+                        raise ValueError("inner")
+                except ValueError:
+                    pass
+
+        with pytest.raises(Fail):
+            duet.run(main)
+
     @duet.sync
     async def test_timeout(self):
         future = duet.AwaitableFuture()
