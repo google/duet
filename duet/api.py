@@ -62,10 +62,14 @@ def run(func: Callable[..., Awaitable[T]], *args, **kwds) -> T:
     """
     scheduler = impl.Scheduler()
     scheduler.init_signals()
+    scheduler.init_asyncgens()
     try:
         main_task = scheduler.spawn(func(*args, **kwds))
         try:
-            while scheduler.active_tasks:
+            while not main_task.done:
+                scheduler.tick()
+            scheduler.close_asyncgens()
+            while scheduler.active_tasks or scheduler.close_asyncgens():
                 scheduler.tick()
             if scheduler.take_interrupt():
                 # Ctrl-C arrived, but no task could take it before the run finished.
@@ -73,7 +77,7 @@ def run(func: Callable[..., Awaitable[T]], *args, **kwds) -> T:
         except BaseException:
             for task in scheduler.active_tasks:
                 task.interrupt(ScopeExit(), force=True)
-            while scheduler.active_tasks:
+            while scheduler.active_tasks or scheduler.close_asyncgens():
                 try:
                     scheduler.tick()
                 except BaseException:
@@ -81,6 +85,7 @@ def run(func: Callable[..., Awaitable[T]], *args, **kwds) -> T:
             raise
         return main_task.take_result()
     finally:
+        scheduler.cleanup_asyncgens()
         scheduler.cleanup_signals()
 
 
@@ -235,8 +240,10 @@ async def pmap_aiter(
                     gen_scope.spawn(task, i, arg, slot)
         except BaseException as e:
             collector.error(e)
-            if isinstance(e, GeneratorExit):
-                # Raise to avoid "coroutine ignored GeneratorExit" errors.
+            if isinstance(e, (GeneratorExit, KeyboardInterrupt)):
+                # Re-raise GeneratorExit (to avoid "coroutine ignored GeneratorExit")
+                # and KeyboardInterrupt (so Ctrl-C is not swallowed in an abandoned
+                # collector).
                 raise
         else:
             collector.done()
@@ -431,8 +438,9 @@ async def new_scope(
         else:
             deadline = min(deadline, scheduler.time() + timeout)
     scope = Scope(main_task, scheduler, tasks)
+    deadline_entry: Optional[impl.DeadlineEntry] = None
     if deadline is not None:
-        main_task.push_deadline(deadline, scope._timeout_error)
+        deadline_entry = main_task.push_deadline(deadline, scope._timeout_error)
     try:
         yield scope
         scope._exiting = True
@@ -449,27 +457,41 @@ async def new_scope(
             await finish_tasks()
     except BaseException as exc:
         scope._exited = True
-        # Discard pending or deferred interrupts owned by this scope, then take
-        # any remaining pending interrupt so it doesn't abort uninterruptible
-        # cleanup or leak out of this scope; preserve KeyboardInterrupt and
-        # outer interrupts.
+        closing_task = impl.current_task_or_none()
+        # Discard pending or deferred interrupts owned by this scope on main_task.
         main_task.discard_interrupts(
             scope._cancelled_error, scope._timeout_error, scope._error_exit
         )
-        pending = main_task.take_interrupt()
+        if closing_task is None or closing_task.scheduler is not scheduler:
+            # Closed synchronously outside this scheduler (e.g. post-run GC):
+            # cannot await tasks, so interrupt and detach them.
+            for task in list(tasks):
+                task.detach(ScopeExit())
+            raise
+        # Take any remaining pending interrupt on closing_task so it doesn't
+        # abort uninterruptible cleanup or leak out of this scope; preserve
+        # KeyboardInterrupt and outer interrupts.
+        pending = closing_task.take_interrupt()
         try:
             # Interrupt remaining tasks.
             if tasks:
-                for task in tasks:
+                for task in list(tasks):
                     if not task.done:
-                        task.interrupt(ScopeExit(), force=True)
+                        if closing_task is main_task:
+                            task.interrupt(ScopeExit(), force=True)
+                        else:
+                            task.detach(ScopeExit())
                 # Finish remaining tasks while ignoring further interrupts.
-                was_interruptible = main_task.interruptible
-                main_task.interruptible = False
+                was_interruptible = closing_task.interruptible
+                closing_task.interruptible = False
                 try:
                     await finish_tasks()
+                except GeneratorExit:
+                    for task in list(tasks):
+                        task.detach(ScopeExit())
+                    raise
                 finally:
-                    main_task.interruptible = was_interruptible
+                    closing_task.interruptible = was_interruptible
             if exc is scope._error_exit and scope._error is not None:
                 # Preserve any explicit __cause__ while suppressing the internal ScopeExit.
                 raise scope._error from scope._error.__cause__
@@ -479,7 +501,7 @@ async def new_scope(
                 if isinstance(pending, KeyboardInterrupt):
                     scheduler.repost_interrupt()
                 else:
-                    main_task.interrupt(pending)
+                    closing_task.interrupt(pending)
     finally:
         scope._exited = True
         scope._error = None
@@ -489,8 +511,8 @@ async def new_scope(
         main_task.discard_interrupts(
             scope._cancelled_error, scope._timeout_error, scope._error_exit
         )
-        if deadline is not None:
-            main_task.pop_deadline()
+        if deadline_entry is not None:
+            main_task.remove_deadline(deadline_entry)
 
 
 class Scope:

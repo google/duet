@@ -14,16 +14,33 @@
 
 """Internal implementation details for duet."""
 
+import collections
 import contextvars
 import enum
 import functools
 import heapq
 import itertools
 import signal
+import sys
 import threading
 import time
+import types
+import weakref
 from concurrent.futures import Future
-from typing import Any, Awaitable, Callable, cast, Coroutine, Generic, List, Optional, Set, TypeVar
+from typing import (
+    Any,
+    AsyncGenerator,
+    Awaitable,
+    Callable,
+    cast,
+    Deque,
+    Generic,
+    List,
+    Optional,
+    Set,
+    TypeVar,
+    Union,
+)
 
 import duet.futuretools as futuretools
 
@@ -48,12 +65,29 @@ class TaskStateError(Exception):
 LOCALS_TASK_SCHEDULER = "__duet_task_scheduler__"
 
 
+class _Detached:
+    """Main task of detached tasks; drops their failures (see Task.detach)."""
+
+    # Refuse, like a task that can't be interrupted, so that a scheduler that
+    # re-posts a refused KeyboardInterrupt still delivers Ctrl-C to another task.
+    can_interrupt = False
+
+    def interrupt(self, error: BaseException, *, force: bool = False) -> None:
+        del error, force
+
+
+_DETACHED = _Detached()
+
+
 class Task(Generic[T]):
     def __init__(
-        self, awaitable: Awaitable[T], scheduler: "Scheduler", main_task: Optional["Task"]
+        self,
+        awaitable: Awaitable[T],
+        scheduler: "Scheduler",
+        main_task: Optional[Union["Task", _Detached]],
     ) -> None:
         self.scheduler = scheduler
-        self.main_task = main_task
+        self.main_task: Optional[Union[Task, _Detached]] = main_task
         self._state = TaskState.WAITING
         self._future: Optional[Future] = None
         self._ready_future: futuretools.AwaitableFuture[None] = futuretools.AwaitableFuture()
@@ -67,7 +101,7 @@ class Task(Generic[T]):
         self._error: Optional[Exception] = None
         self._deadlines: List[DeadlineEntry] = []
         self._generator = awaitable.__await__()  # Returns coroutine generator.
-        if isinstance(awaitable, Coroutine):
+        if isinstance(awaitable, types.CoroutineType) and awaitable.cr_frame is not None:
             awaitable.cr_frame.f_locals.setdefault(LOCALS_TASK_SCHEDULER, scheduler)
 
     def _check_state(self, expected_state: TaskState) -> None:
@@ -139,7 +173,7 @@ class Task(Generic[T]):
                 # delivered, so wake this step now.
                 self._wake()
 
-    def push_deadline(self, deadline: float, timeout_error: TimeoutError) -> None:
+    def push_deadline(self, deadline: float, timeout_error: TimeoutError) -> "DeadlineEntry":
         if self._deadlines:
             entry = self._deadlines[-1]
             if entry.deadline < deadline:
@@ -148,10 +182,15 @@ class Task(Generic[T]):
         entry = DeadlineEntry(self, deadline, timeout_error)
         self.scheduler.add_deadline(entry)
         self._deadlines.append(entry)
+        return entry
 
-    def pop_deadline(self) -> None:
-        entry = self._deadlines.pop(-1)
-        self.scheduler.remove_deadline(entry)
+    def remove_deadline(self, entry: "DeadlineEntry") -> None:
+        try:
+            self._deadlines.remove(entry)
+        except ValueError:
+            return
+        if self.scheduler is not None:
+            self.scheduler.remove_deadline(entry)
 
     @property
     def interruptible(self) -> bool:
@@ -231,12 +270,21 @@ class Task(Generic[T]):
         if self._future:
             self._future.cancel()
 
+    def detach(self, error: BaseException) -> None:
+        """Detaches this task from its main task and interrupts it with error.
+
+        The task keeps running until it handles the interrupt, but its failure
+        will no longer be reported to its former main task.
+        """
+        self.main_task = _DETACHED
+        self.interrupt(error, force=True)
+
     def close(self):
         try:
             self._generator.close()
         finally:
             while self._deadlines:
-                self.pop_deadline()
+                self.remove_deadline(self._deadlines[-1])
             self._interrupt = None
             self._deferred_interrupts.clear()
             self.scheduler = None
@@ -256,6 +304,11 @@ def current_task() -> Task:
         return _current_task.get()
     except LookupError:
         raise RuntimeError("Can only be called from an async function.")
+
+
+def current_task_or_none() -> Optional[Task]:
+    """Gets the currently-running duet task, or None if not in a task."""
+    return _current_task.get(None)
 
 
 def current_scheduler() -> "Scheduler":
@@ -394,8 +447,18 @@ class Scheduler:
         self._interrupted = False
         self._deadlines: List[DeadlineEntry] = []
         self._valid_deadlines = 0
+        self._prev_asyncgen_hooks: Optional[Any] = None
+        # WeakKeyDictionary preserves insertion order so outer asyncgens are closed
+        # before inner ones (such as @asynccontextmanager new_scope frames).
+        self._asyncgens: weakref.WeakKeyDictionary[AsyncGenerator[Any, Any], None] = (
+            weakref.WeakKeyDictionary()
+        )
+        self._pending_finalizers: Deque[AsyncGenerator[Any, Any]] = collections.deque()
+        self._asyncgens_closed = False
 
-    def spawn(self, awaitable: Awaitable[Any], main_task: Optional[Task] = None) -> Task:
+    def spawn(
+        self, awaitable: Awaitable[Any], main_task: Optional[Union[Task, _Detached]] = None
+    ) -> Task:
         """Spawns a new Task to run an awaitable in this Scheduler.
 
         Note that the task will not be advanced until the next scheduler tick.
@@ -453,6 +516,7 @@ class Scheduler:
 
     def _get_ready_tasks(self) -> List[Task]:
         while True:
+            self.drain_asyncgen_finalizers()
             if self._interrupted:
                 # Deliver the KeyboardInterrupt to a root task (main_task is None)
                 # first so background tasks unwind via ScopeExit and cannot absorb
@@ -572,3 +636,66 @@ class Scheduler:
     def cleanup_signals(self):
         if self._prev_signal:
             signal.signal(signal.SIGINT, self._prev_signal)
+
+    def init_asyncgens(self) -> None:
+        self._prev_asyncgen_hooks = sys.get_asyncgen_hooks()
+        sys.set_asyncgen_hooks(
+            firstiter=self._firstiter_asyncgen, finalizer=self._finalize_asyncgen
+        )
+
+    def _firstiter_asyncgen(self, agen: AsyncGenerator[Any, Any]) -> None:
+        if not self._asyncgens_closed:
+            self._asyncgens[agen] = None
+
+    def _finalize_asyncgen(self, agen: AsyncGenerator[Any, Any]) -> None:
+        self._asyncgens.pop(agen, None)
+        if self._asyncgens_closed:
+            return
+        self._pending_finalizers.append(agen)
+        self._ready_tasks.interrupt()
+
+    def _spawn_asyncgen_close(self, agen: AsyncGenerator[Any, Any]) -> None:
+        async def _close() -> None:
+            if isinstance(agen, types.AsyncGeneratorType) and (
+                agen.ag_frame is None or agen.ag_running
+            ):
+                return
+            await agen.aclose()
+
+        self.spawn(_close(), main_task=_DETACHED)
+
+    def drain_asyncgen_finalizers(self) -> bool:
+        """Spawns aclose() tasks for any GC-finalized async generators."""
+        spawned = False
+        while self._pending_finalizers:
+            agen = self._pending_finalizers.popleft()
+            if isinstance(agen, types.AsyncGeneratorType) and (
+                agen.ag_frame is None or agen.ag_running
+            ):
+                continue
+            self._spawn_asyncgen_close(agen)
+            spawned = True
+        return spawned
+
+    def close_asyncgens(self) -> bool:
+        """Spawns aclose() tasks for all remaining open, non-running async generators."""
+        spawned = self.drain_asyncgen_finalizers()
+        for agen in list(self._asyncgens):
+            if isinstance(agen, types.AsyncGeneratorType):
+                if agen.ag_frame is None:
+                    self._asyncgens.pop(agen, None)
+                    continue
+                if agen.ag_running:
+                    continue
+            self._asyncgens.pop(agen, None)
+            self._spawn_asyncgen_close(agen)
+            spawned = True
+        return spawned
+
+    def cleanup_asyncgens(self) -> None:
+        self._asyncgens_closed = True
+        self._pending_finalizers.clear()
+        self._asyncgens.clear()
+        if self._prev_asyncgen_hooks is not None:
+            sys.set_asyncgen_hooks(*self._prev_asyncgen_hooks)
+            self._prev_asyncgen_hooks = None

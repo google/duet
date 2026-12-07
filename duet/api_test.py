@@ -23,7 +23,7 @@ import threading
 import time
 import weakref
 from collections.abc import Iterator
-from typing import Any, Awaitable, Callable, List, Tuple
+from typing import Any, AsyncGenerator, Awaitable, Callable, List, Tuple
 
 import pytest
 
@@ -1799,6 +1799,300 @@ class TestScope:
 
         duet.run(main)
         assert [type(e) for e in task_errors] == [duet.ScopeExit]
+
+    # Without asyncgen cleanup, closing the generator synchronously fails with an
+    # unraisable "RuntimeError: async generator ignored GeneratorExit", which
+    # pytest only reports as a warning by default.
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+    def test_async_generator_with_scope_closed_when_caller_fails(self) -> None:
+        """A generator with a scope can be closed after the caller fails mid-iteration."""
+
+        async def generate() -> AsyncGenerator[int, None]:
+            async def work(x: int) -> int:
+                await duet.completed_future(None)
+                return x * 2
+
+            async with duet.new_scope() as scope:
+                async for value in duet.pmap_aiter(scope, work, [1, 2, 3, 4]):
+                    yield value
+
+        async def main() -> None:
+            async for _ in generate():
+                raise Fail()
+
+        with pytest.raises(Fail):
+            duet.run(main)
+
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+    @pytest.mark.parametrize("close", ["del", "aclose"])
+    def test_async_generator_with_scope_closed_early(self, close: str) -> None:
+        """Tasks of a scope in a closed generator must not interrupt the caller."""
+        log: List[str] = []
+        child_started: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+        async def child() -> None:
+            child_started.set_result(None)
+            try:
+                await duet.AwaitableFuture()  # Never completes.
+            except BaseException:
+                log.append("child interrupted")
+                raise
+
+        async def generate() -> AsyncGenerator[int, None]:
+            async with duet.new_scope() as scope:
+                scope.spawn(child)
+                await child_started
+                yield 1
+                yield 2
+
+        async def main() -> None:
+            gen = generate()
+            async for _ in gen:
+                break
+            if close == "del":
+                del gen
+            else:
+                await gen.aclose()
+            assert impl.current_task().interruptible
+            await duet.sleep(0.05)
+            log.append("main done")
+
+        duet.run(main)
+        assert log == ["child interrupted", "main done"]
+
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+    def test_async_generator_aclose_waits_for_spawned_tasks(self) -> None:
+        """Explicit await gen.aclose() waits for spawned tasks to finish cleanup."""
+        log: List[str] = []
+        child_started: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+        async def child() -> None:
+            child_started.set_result(None)
+            try:
+                await duet.AwaitableFuture()
+            finally:
+                await duet.sleep(0.02)
+                log.append("child cleaned up")
+
+        async def generate() -> AsyncGenerator[int, None]:
+            try:
+                async with duet.new_scope() as scope:
+                    scope.spawn(child)
+                    await child_started
+                    yield 1
+            finally:
+                log.append("gen finally")
+
+        async def main() -> None:
+            gen = generate()
+            async for _ in gen:
+                break
+            await gen.aclose()
+            log.append("after aclose")
+
+        duet.run(main)
+        assert log == ["child cleaned up", "gen finally", "after aclose"]
+
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+    def test_async_generator_gc_finalizer_waits_for_scope_before_outer_finally(self) -> None:
+        """GC finalizer awaits spawned task cleanup before running outer finally blocks."""
+        log: List[str] = []
+        child_started: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+        async def child() -> None:
+            child_started.set_result(None)
+            try:
+                await duet.AwaitableFuture()
+            finally:
+                await duet.sleep(0.02)
+                log.append("child cleaned up")
+
+        async def generate() -> AsyncGenerator[int, None]:
+            try:
+                async with duet.new_scope() as scope:
+                    scope.spawn(child)
+                    await child_started
+                    yield 1
+            finally:
+                log.append("gen finally")
+
+        async def main() -> None:
+            gen = generate()
+            async for _ in gen:
+                break
+            del gen
+
+        duet.run(main)
+        assert log == ["child cleaned up", "gen finally"]
+
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+    def test_async_generator_saved_past_main_return_closed_by_duet_run(self) -> None:
+        """Unclosed asyncgens still referenced after main() returns are closed by duet.run."""
+        saved: List[Any] = []
+        log: List[str] = []
+        child_started: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+        async def child() -> None:
+            child_started.set_result(None)
+            try:
+                await duet.AwaitableFuture()
+            finally:
+                log.append("child cleaned up")
+
+        async def generate() -> AsyncGenerator[int, None]:
+            async with duet.new_scope() as scope:
+                scope.spawn(child)
+                await child_started
+                yield 1
+
+        async def main() -> None:
+            gen = generate()
+            saved.append(gen)
+            async for _ in gen:
+                break
+
+        assert not run_with_hang_guard(main)
+        assert log == ["child cleaned up"]
+        assert saved[0].ag_frame is None
+
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+    @pytest.mark.parametrize("close", ["del", "aclose"])
+    def test_async_generator_with_timeout_closed_non_lifo(self, close: str) -> None:
+        """Closing a generator with a timeout scope must not pop an enclosing caller deadline."""
+
+        async def generate() -> AsyncGenerator[int, None]:
+            async with duet.new_scope(timeout=10.0):
+                yield 1
+
+        async def main() -> None:
+            gen = generate()
+            async for _ in gen:
+                break
+            with pytest.raises(TimeoutError):
+                async with duet.timeout_scope(0.05):
+                    if close == "del":
+                        del gen
+                    else:
+                        await gen.aclose()
+                    await duet.AwaitableFuture()
+
+        assert not run_with_hang_guard(main)
+
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+    def test_async_generator_with_timeout_closed_after_caller_fails(self) -> None:
+        """Closing a timeout-scoped generator after main_task closes must not raise IndexError."""
+        schedulers: List[impl.Scheduler] = []
+
+        async def generate() -> AsyncGenerator[int, None]:
+            async with duet.new_scope(timeout=10.0):
+                yield 1
+
+        async def main() -> None:
+            schedulers.append(impl.current_scheduler())
+            async for _ in generate():
+                raise Fail()
+
+        with pytest.raises(Fail):
+            duet.run(main)
+        assert schedulers[0]._valid_deadlines == 0
+
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+    def test_nested_duet_run_preserves_outer_asyncgens(self) -> None:
+        """A nested duet.run() closes only its own asyncgens and restores outer hooks."""
+        outer_values: List[int] = []
+        inner_closed = False
+
+        async def inner_gen() -> AsyncGenerator[int, None]:
+            nonlocal inner_closed
+            try:
+                async with duet.new_scope():
+                    yield 10
+                    yield 20
+            finally:
+                inner_closed = True
+
+        async def outer_gen() -> AsyncGenerator[int, None]:
+            async with duet.new_scope():
+                yield 1
+                yield 2
+
+        async def inner_main() -> None:
+            async for _ in inner_gen():
+                break
+
+        async def outer_main() -> None:
+            async for value in outer_gen():
+                outer_values.append(value)
+                if value == 1:
+                    duet.run(inner_main)
+
+        prev_hooks = sys.get_asyncgen_hooks()
+        duet.run(outer_main)
+        assert outer_values == [1, 2]
+        assert inner_closed
+        assert sys.get_asyncgen_hooks() == prev_hooks
+
+    @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
+    def test_async_generator_closed_from_different_task_waits_for_spawned_tasks(self) -> None:
+        """Explicit aclose() from a different task awaits spawned tasks without touching caller."""
+        log: List[str] = []
+        child_started: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+        async def child() -> None:
+            child_started.set_result(None)
+            try:
+                await duet.AwaitableFuture()
+            finally:
+                await duet.sleep(0.02)
+                log.append("child cleaned up")
+
+        async def generate() -> AsyncGenerator[int, None]:
+            async with duet.new_scope() as scope:
+                scope.spawn(child)
+                await child_started
+                yield 1
+
+        async def closer(gen: AsyncGenerator[int, None]) -> None:
+            await gen.aclose()
+            log.append("closer done")
+
+        async def main() -> None:
+            gen = generate()
+            async for _ in gen:
+                break
+            async with duet.new_scope() as scope:
+                scope.spawn(closer, gen)
+                assert impl.current_task().interruptible
+
+        duet.run(main)
+        assert log == ["child cleaned up", "closer done"]
+
+    def test_pmap_aiter_keyboard_interrupt_in_generate_not_swallowed(self) -> None:
+        """KeyboardInterrupt hitting pmap_aiter's generate task is not swallowed."""
+        generate_tasks: List[impl.Task] = []
+        iter_waiting: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+        async def items() -> AsyncGenerator[int, None]:
+            generate_tasks.append(impl.current_task())
+            yield 0
+            iter_waiting.set_result(None)
+            await duet.AwaitableFuture()
+            yield 1
+
+        async def work(x: int) -> int:
+            return x
+
+        async def main() -> None:
+            async with duet.new_scope() as scope:
+                aiter_obj = duet.pmap_aiter(scope, work, items())
+                async for _ in aiter_obj:
+                    break
+                del aiter_obj  # Collector is abandoned; nobody reads it.
+                await iter_waiting
+                generate_tasks[0].interrupt(KeyboardInterrupt())
+                await duet.AwaitableFuture()
+
+        assert [type(e) for e in run_with_hang_guard(main)] == [KeyboardInterrupt]
 
 
 @pytest.mark.skipif(
