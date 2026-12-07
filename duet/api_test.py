@@ -1477,6 +1477,295 @@ class TestScope:
         duet.run(main)
         assert completed
 
+    def test_scope_exit_not_lost_when_subtask_cleaning_up_inner_scope(self) -> None:
+        """ScopeExit sent while a subtask is uninterruptible is delivered afterward."""
+        inner_cleaning_up: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        release_grandchild: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        child_tasks: List[impl.Task] = []
+        child_errors: List[type] = []
+
+        async def grandchild() -> None:
+            try:
+                await duet.AwaitableFuture()
+            finally:
+                inner_cleaning_up.set_result(None)
+                await release_grandchild
+
+        async def child() -> None:
+            child_tasks.append(impl.current_task())
+            try:
+                async with duet.new_scope() as inner:
+                    inner.spawn(grandchild)
+                    await duet.completed_future(None)
+                    raise ValueError("inner")
+            except ValueError:
+                pass
+            try:
+                await duet.AwaitableFuture()
+            except BaseException as e:
+                child_errors.append(type(e))
+                raise
+
+        async def releaser() -> None:
+            await inner_cleaning_up
+            await duet.completed_future(None)
+            release_grandchild.set_result(None)
+
+        async def main() -> None:
+            async with duet.new_scope() as top:
+                top.spawn(releaser)
+                with pytest.raises(Fail):
+                    async with duet.new_scope() as outer:
+                        outer.spawn(child)
+                        await inner_cleaning_up
+                        assert not child_tasks[0].interruptible
+                        raise Fail()
+
+        assert not run_with_hang_guard(main)
+        assert child_errors == [duet.ScopeExit]
+
+    def test_scope_exit_supersedes_pending_inner_task_error_exit(self) -> None:
+        """An outer ScopeExit supersedes a subtask's pending inner _error_exit."""
+        grandchild_go: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        child_tasks: List[impl.Task] = []
+        child_errors: List[type] = []
+
+        async def grandchild() -> None:
+            await grandchild_go
+            raise ValueError("inner")
+
+        async def child() -> None:
+            child_tasks.append(impl.current_task())
+            try:
+                try:
+                    async with duet.new_scope() as inner:
+                        inner.spawn(grandchild)
+                        await duet.AwaitableFuture()
+                except ValueError:
+                    await duet.AwaitableFuture()
+            except BaseException as e:
+                child_errors.append(type(e))
+                raise
+
+        async def main() -> None:
+            async with duet.new_scope() as outer:
+                outer.spawn(child)
+                await duet.completed_future(None)
+                await duet.completed_future(None)
+                # Wake grandchild first, then main_task in the same tick; child
+                # gets inner._error_exit queued by grandchild before main_task fails.
+                grandchild_go.set_result(None)
+                await duet.completed_future(None)
+                assert isinstance(child_tasks[0]._interrupt, duet.ScopeExit)
+                raise Fail()
+
+        assert [type(e) for e in run_with_hang_guard(main)] == [Fail]
+        assert child_errors == [duet.ScopeExit]
+
+    def test_scope_exit_superseding_keyboard_interrupt_preserves_sigint(self) -> None:
+        """Superseding a subtask's pending KeyboardInterrupt re-posts SIGINT."""
+        child_started: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        child_tasks: List[impl.Task] = []
+        child_errors: List[type] = []
+
+        async def child() -> None:
+            child_tasks.append(impl.current_task())
+            child_started.set_result(None)
+            try:
+                await duet.AwaitableFuture()
+            except BaseException as e:
+                child_errors.append(type(e))
+                raise
+
+        async def main() -> None:
+            with pytest.raises(Fail):
+                async with duet.new_scope() as scope:
+                    scope.spawn(child)
+                    await child_started
+                    child_tasks[0].interrupt(KeyboardInterrupt())
+                    assert isinstance(child_tasks[0]._interrupt, KeyboardInterrupt)
+                    raise Fail()
+            await duet.AwaitableFuture()
+
+        assert [type(e) for e in run_with_hang_guard(main)] == [KeyboardInterrupt]
+        assert child_errors == [duet.ScopeExit]
+
+    def test_task_error_during_inner_cleanup_interrupts_subsequent_await(self) -> None:
+        """An outer task error while an inner scope cleans up interrupts later awaits."""
+        inner_cleaning_up: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        outer_failed: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+        async def fail_outer() -> None:
+            await inner_cleaning_up
+            try:
+                raise Fail()
+            finally:
+                outer_failed.set_result(None)
+
+        async def inner_child() -> None:
+            try:
+                await duet.AwaitableFuture()
+            finally:
+                inner_cleaning_up.set_result(None)
+                await outer_failed
+
+        async def main() -> None:
+            async with duet.new_scope() as outer:
+                outer.spawn(fail_outer)
+                try:
+                    async with duet.new_scope() as inner:
+                        inner.spawn(inner_child)
+                        await duet.completed_future(None)
+                        raise ValueError("inner")
+                except ValueError:
+                    pass
+                await duet.AwaitableFuture()
+
+        assert [type(e) for e in run_with_hang_guard(main)] == [Fail]
+
+    @pytest.mark.parametrize("catch_cancel", [False, True])
+    def test_task_error_queued_behind_outer_cancel_preserves_order(
+        self, catch_cancel: bool
+    ) -> None:
+        """A task error queued behind an outer cancel preserves order and is not lost."""
+        go: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        outer_scopes: List[duet.Scope] = []
+        completed_after_cancel = False
+
+        async def canceller() -> None:
+            await go
+            outer_scopes[0].cancel()
+
+        async def fail_inner() -> None:
+            await go
+            raise Fail()
+
+        async def main() -> None:
+            nonlocal completed_after_cancel
+            try:
+                async with duet.new_scope() as outer:
+                    outer_scopes.append(outer)
+                    outer.spawn(canceller)
+                    async with duet.new_scope() as inner:
+                        inner.spawn(fail_inner)
+                        await duet.completed_future(None)
+                        # ReadySet runs canceller, then fail_inner, then main_task.
+                        go.set_result(None)
+                        try:
+                            await duet.AwaitableFuture()
+                        except duet.CancelledError:
+                            if not catch_cancel:
+                                raise
+                            await duet.AwaitableFuture()
+            except duet.CancelledError:
+                assert not catch_cancel
+                # Ensure inner._error_exit was discarded and does not leak.
+                await duet.completed_future(None)
+                completed_after_cancel = True
+
+        errors = run_with_hang_guard(main)
+        if catch_cancel:
+            assert [type(e) for e in errors] == [Fail]
+        else:
+            assert not errors
+            assert completed_after_cancel
+
+    def test_task_error_during_own_scope_teardown_does_not_leak(self) -> None:
+        """A subtask failing during its own scope's error teardown does not leak ScopeExit."""
+        completed = False
+
+        async def child() -> None:
+            try:
+                await duet.AwaitableFuture()
+            finally:
+                raise RuntimeError("cleanup error")
+
+        async def main() -> None:
+            nonlocal completed
+            with pytest.raises(Fail):
+                async with duet.new_scope() as scope:
+                    scope.spawn(child)
+                    await duet.completed_future(None)
+                    raise Fail()
+            await duet.completed_future(None)
+            completed = True
+
+        assert not run_with_hang_guard(main)
+        assert completed
+
+    def test_duet_run_cleanup_interrupts_uninterruptible_task(self) -> None:
+        """duet.run cleanup delivers ScopeExit to a temporarily uninterruptible task."""
+        cleaning_up: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        release: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        orphan_errors: List[type] = []
+
+        async def inner_child() -> None:
+            try:
+                await duet.AwaitableFuture()
+            finally:
+                cleaning_up.set_result(None)
+                await release
+
+        async def orphan() -> None:
+            try:
+                async with duet.new_scope() as inner:
+                    inner.spawn(inner_child)
+                    await duet.completed_future(None)
+                    raise ValueError("inner")
+            except ValueError:
+                pass
+            try:
+                await duet.AwaitableFuture()
+            except BaseException as e:
+                orphan_errors.append(type(e))
+                raise
+
+        async def releaser() -> None:
+            await cleaning_up
+            await duet.completed_future(None)
+            release.set_result(None)
+
+        async def main() -> None:
+            scheduler = impl.current_scheduler()
+            scheduler.spawn(orphan())
+            scheduler.spawn(releaser())
+            await cleaning_up
+            raise Fail()
+
+        assert [type(e) for e in run_with_hang_guard(main)] == [Fail]
+        assert orphan_errors == [duet.ScopeExit]
+
+    def test_outer_cancel_during_inner_cleanup_interrupts_subsequent_await(self) -> None:
+        """An outer scope.cancel() during inner cleanup is deferred, not dropped."""
+        inner_cleaning_up: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        outer_cancelled: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+        async def canceller(outer: duet.Scope) -> None:
+            await inner_cleaning_up
+            outer.cancel()
+            outer_cancelled.set_result(None)
+
+        async def inner_child() -> None:
+            try:
+                await duet.AwaitableFuture()
+            finally:
+                inner_cleaning_up.set_result(None)
+                await outer_cancelled
+
+        async def main() -> None:
+            async with duet.new_scope() as outer:
+                outer.spawn(canceller, outer)
+                try:
+                    async with duet.new_scope() as inner:
+                        inner.spawn(inner_child)
+                        await duet.completed_future(None)
+                        raise ValueError("inner")
+                except ValueError:
+                    pass
+                await duet.AwaitableFuture()
+
+        assert [type(e) for e in run_with_hang_guard(main)] == [duet.CancelledError]
+
     def test_cancel_while_exiting_with_active_task_still_cancels(self) -> None:
         """Cancelling a scope in __aexit__ while background tasks are still running cancels it."""
         task_errors: List[BaseException] = []

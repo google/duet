@@ -72,7 +72,7 @@ def run(func: Callable[..., Awaitable[T]], *args, **kwds) -> T:
                 raise KeyboardInterrupt
         except BaseException:
             for task in scheduler.active_tasks:
-                task.interrupt(ScopeExit())
+                task.interrupt(ScopeExit(), force=True)
             while scheduler.active_tasks:
                 try:
                     scheduler.tick()
@@ -449,22 +449,20 @@ async def new_scope(
             await finish_tasks()
     except BaseException as exc:
         scope._exited = True
-        # Take any already-pending interrupt on main_task so it doesn't abort
-        # uninterruptible cleanup or leak out of this scope. Discard interrupts
-        # owned by this scope; preserve KeyboardInterrupt and outer interrupts.
+        # Discard pending or deferred interrupts owned by this scope, then take
+        # any remaining pending interrupt so it doesn't abort uninterruptible
+        # cleanup or leak out of this scope; preserve KeyboardInterrupt and
+        # outer interrupts.
+        main_task.discard_interrupts(
+            scope._cancelled_error, scope._timeout_error, scope._error_exit
+        )
         pending = main_task.take_interrupt()
-        if (
-            pending is scope._cancelled_error
-            or pending is scope._timeout_error
-            or pending is scope._error_exit
-        ):
-            pending = None
         try:
             # Interrupt remaining tasks.
             if tasks:
                 for task in tasks:
                     if not task.done:
-                        task.interrupt(ScopeExit())
+                        task.interrupt(ScopeExit(), force=True)
                 # Finish remaining tasks while ignoring further interrupts.
                 was_interruptible = main_task.interruptible
                 main_task.interruptible = False
@@ -486,9 +484,11 @@ async def new_scope(
         scope._exited = True
         scope._error = None
         scope._error_exit.__traceback__ = None
-        # Clear any cancel from this scope that raced in right before setting
-        # _exited = True (e.g. from another thread after finish_tasks returned).
-        main_task.discard_interrupt(scope._cancelled_error)
+        # Clear any scope-owned interrupts that remained queued or raced in
+        # right before setting _exited = True (e.g. cancel from another thread).
+        main_task.discard_interrupts(
+            scope._cancelled_error, scope._timeout_error, scope._error_exit
+        )
         if deadline is not None:
             main_task.pop_deadline()
 
@@ -526,7 +526,11 @@ class Scope:
         except Exception as e:
             if self._error is None:
                 self._error = e
-            raise self._error_exit from None
+                if not self._exited:
+                    self._main_task.interrupt(self._error_exit)
+        except ScopeExit:
+            if not self._exited:
+                raise
         finally:
             self._tasks.discard(task)
 
