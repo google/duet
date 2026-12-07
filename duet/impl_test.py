@@ -393,3 +393,143 @@ class TestScheduler:
         with pytest.raises(KeyboardInterrupt):
             duet.run(main)
         assert events == ["deferred"]
+
+
+class TestDeferredScopeExit:
+    def test_scope_exit_supersedes_same_tick_sleep_timeout_without_double_interrupt(self) -> None:
+        """Parent ScopeExit supersedes a subtask's expiring sleep on the same tick."""
+        scheduler = FakeClockScheduler(now=100.0)
+        iterations = 0
+        cleanup_done = False
+        release_cleanup: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+        async def sleeper() -> None:
+            nonlocal iterations, cleanup_done
+            try:
+                while True:
+                    iterations += 1
+                    await duet.sleep(1.0)
+            finally:
+                await release_cleanup
+                cleanup_done = True
+
+        async def main() -> None:
+            async with duet.new_scope(timeout=1.0) as scope:
+                scope.spawn(sleeper)
+                await duet.AwaitableFuture()
+
+        root = scheduler.spawn(main())
+        # Start main and sleeper so both register deadlines at t=101.0.
+        scheduler.tick()
+        scheduler.tick()
+        assert iterations == 1
+        assert scheduler._valid_deadlines == 2
+
+        # Expire both deadlines in one tick: main gets TimeoutError, sleeper
+        # initially gets sleep's TimeoutError, then main's ScopeExit supersedes it.
+        scheduler.now = 101.0
+        scheduler.tick()
+        assert iterations == 1
+        assert not cleanup_done
+
+        # Release sleeper's finally cleanup; it must finish without a second ScopeExit.
+        release_cleanup.set_result(None)
+        with pytest.raises(TimeoutError):
+            while scheduler.active_tasks:
+                scheduler.tick()
+        assert root.done
+        assert iterations == 1
+        assert cleanup_done
+
+    def test_task_error_not_lost_on_same_tick_as_main_sleep_timeout(self) -> None:
+        """A background task error queued behind duet.sleep's TimeoutError is not lost."""
+        scheduler = FakeClockScheduler(now=100.0)
+        iterations = 0
+        trigger_fail: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+        class Boom(Exception):
+            pass
+
+        async def fail() -> None:
+            await trigger_fail
+            raise Boom()
+
+        async def main() -> None:
+            nonlocal iterations
+            async with duet.new_scope() as scope:
+                scope.spawn(fail)
+                while True:
+                    iterations += 1
+                    await duet.sleep(1.0)
+
+        scheduler.spawn(main())
+        scheduler.tick()
+        scheduler.tick()
+        assert iterations == 1
+
+        # Trigger fail and expire main's sleep in the same tick.
+        trigger_fail.set_result(None)
+        scheduler.now = 101.0
+        with pytest.raises(Boom):
+            while scheduler.active_tasks:
+                scheduler.tick()
+        assert iterations == 1
+
+    def test_setting_interruptible_true_wakes_suspended_task_with_deferred_exit(self) -> None:
+        """Re-enabling interruptible on a waiting task immediately wakes it."""
+        scheduler = FakeClockScheduler(now=100.0)
+        caught: List[type] = []
+
+        async def worker() -> None:
+            try:
+                await duet.AwaitableFuture()
+            except BaseException as e:
+                caught.append(type(e))
+                raise
+
+        task = scheduler.spawn(worker())
+        scheduler.tick()
+        task.interruptible = False
+        task.interrupt(duet.ScopeExit(), force=True)
+        assert task._interrupt is None
+        task.interruptible = True
+        with pytest.raises(duet.ScopeExit):
+            scheduler.tick()
+        assert caught == [duet.ScopeExit]
+
+    def test_outer_timeout_during_inner_cleanup_interrupts_subsequent_await(self) -> None:
+        """An outer deadline expiring during inner cleanup is deferred, not dropped."""
+        scheduler = FakeClockScheduler(now=100.0)
+        inner_cleaning_up: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        release_inner: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+        async def inner_child() -> None:
+            try:
+                await duet.AwaitableFuture()
+            finally:
+                inner_cleaning_up.set_result(None)
+                await release_inner
+
+        async def main() -> None:
+            async with duet.new_scope(timeout=1.0):
+                try:
+                    async with duet.new_scope() as inner:
+                        inner.spawn(inner_child)
+                        await duet.completed_future(None)
+                        raise ValueError("inner")
+                except ValueError:
+                    pass
+                await duet.AwaitableFuture()
+
+        root = scheduler.spawn(main())
+        # Advance until inner_child is in finally and root is uninterruptible.
+        while not inner_cleaning_up.done():
+            scheduler.tick()
+        assert not root.interruptible
+
+        # Expire outer's deadline while root is uninterruptible, then finish inner.
+        scheduler.now = 101.0
+        release_inner.set_result(None)
+        with pytest.raises(TimeoutError):
+            while scheduler.active_tasks:
+                scheduler.tick()

@@ -58,10 +58,11 @@ class Task(Generic[T]):
         self._future: Optional[Future] = None
         self._ready_future: futuretools.AwaitableFuture[None] = futuretools.AwaitableFuture()
         self._ready_future.set_result(None)  # Ready to advance.
-        self.interruptible = True
+        self._interruptible = True
         self._context = contextvars.copy_context()
         self._context.run(_current_task.set, self)
         self._interrupt: Optional[BaseException] = None
+        self._deferred_interrupts: List[BaseException] = []
         self._result: Optional[T] = None
         self._error: Optional[Exception] = None
         self._deadlines: List[DeadlineEntry] = []
@@ -115,11 +116,12 @@ class Task(Generic[T]):
             self._error = error
             self._state = TaskState.FAILED
             if self.main_task:
-                interrupted = self.main_task.interrupt(error)
-                if not interrupted and isinstance(error, KeyboardInterrupt):
+                if isinstance(error, KeyboardInterrupt) and not self.main_task.can_interrupt:
                     # The main task can't take it now, e.g. it is not interruptible while
                     # it finishes its tasks after another error. Keep Ctrl-C pending.
                     self.scheduler.repost_interrupt()
+                else:
+                    self.main_task.interrupt(error)
                 return
             else:
                 raise
@@ -131,10 +133,10 @@ class Task(Generic[T]):
             self._future = f
             self._ready_future = ready_future
             self._state = TaskState.WAITING
-            if self._interrupt:
-                # An interrupt that arrived while the task was running (e.g. it
-                # cancelled its own scope) could only wake the previous step, which
-                # was already done, so wake this step now.
+            if self._interrupt is not None or (self._interruptible and self._deferred_interrupts):
+                # An interrupt arrived while the task was running (e.g. it
+                # cancelled its own scope) or a deferred interrupt can now be
+                # delivered, so wake this step now.
                 self._wake()
 
     def push_deadline(self, deadline: float, timeout_error: TimeoutError) -> None:
@@ -151,30 +153,77 @@ class Task(Generic[T]):
         entry = self._deadlines.pop(-1)
         self.scheduler.remove_deadline(entry)
 
-    def interrupt(self, error: BaseException) -> bool:
-        """Interrupts this task with error, if it can be interrupted now.
+    @property
+    def interruptible(self) -> bool:
+        return self._interruptible
 
-        Returns False, and does nothing, if this task is done, not interruptible
-        or already has an interrupt pending.
+    @interruptible.setter
+    def interruptible(self, value: bool) -> None:
+        self._interruptible = value
+        if value and not self.done and self._interrupt is None and self._deferred_interrupts:
+            self._wake()
+
+    @property
+    def can_interrupt(self) -> bool:
+        """Returns True if this task can accept an immediate interrupt now."""
+        return (
+            not self.done
+            and self._interruptible
+            and self._interrupt is None
+            and not self._deferred_interrupts
+        )
+
+    def interrupt(self, error: BaseException, *, force: bool = False) -> None:
+        """Interrupts this task with error without dropping it.
+
+        If force is False (the default) and this task is currently
+        uninterruptible or already has an interrupt pending, error is queued
+        behind earlier interrupts and delivered once the task can accept it
+        (unless discarded first).
+
+        If force is True, error supersedes any pending or queued interrupts
+        (re-posting a superseded KeyboardInterrupt to the scheduler so Ctrl-C
+        is not lost) and is deferred only if this task is temporarily
+        uninterruptible.
         """
-        if self.done or not self.interruptible or self._interrupt:
-            return False
-        self._interrupt = error
-        self._wake()
-        return True
+        if self.done:
+            return
+        if force:
+            self._deferred_interrupts.clear()
+            if not self._interruptible:
+                self._deferred_interrupts.append(error)
+                return
+            if isinstance(self._interrupt, KeyboardInterrupt):
+                self.scheduler.repost_interrupt()
+            self._interrupt = error
+            self._wake()
+            return
+        if self.can_interrupt:
+            self._interrupt = error
+            self._wake()
+        elif self._interrupt is not error and not any(
+            e is error for e in self._deferred_interrupts
+        ):
+            self._deferred_interrupts.append(error)
 
     def take_interrupt(self) -> Optional[BaseException]:
-        """Clears and returns any pending interrupt on this task."""
-        interrupt = self._interrupt
-        self._interrupt = None
-        return interrupt
-
-    def discard_interrupt(self, error: BaseException) -> bool:
-        """Clears a pending interrupt if it is the exact given error instance."""
-        if self._interrupt is error:
+        """Clears and returns the next deliverable interrupt on this task."""
+        if self._interrupt is not None:
+            interrupt = self._interrupt
             self._interrupt = None
-            return True
-        return False
+            return interrupt
+        if self._interruptible and self._deferred_interrupts:
+            return self._deferred_interrupts.pop(0)
+        return None
+
+    def discard_interrupts(self, *errors: BaseException) -> None:
+        """Clears any pending or deferred interrupts matching the given instances."""
+        if self._interrupt is not None and any(self._interrupt is e for e in errors):
+            self._interrupt = None
+        if self._deferred_interrupts:
+            self._deferred_interrupts = [
+                d for d in self._deferred_interrupts if not any(d is e for e in errors)
+            ]
 
     def _wake(self) -> None:
         """Makes the task ready to advance, cancelling the future it is waiting for."""
@@ -188,6 +237,8 @@ class Task(Generic[T]):
         finally:
             while self._deadlines:
                 self.pop_deadline()
+            self._interrupt = None
+            self._deferred_interrupts.clear()
             self.scheduler = None
             self.main_task = None
 
@@ -409,7 +460,8 @@ class Scheduler:
                 # interrupt pending. If no task accepts it, leave the signal pending
                 # for a later tick.
                 for task in self.active_tasks:
-                    if task.interrupt(KeyboardInterrupt()):
+                    if task.can_interrupt:
+                        task.interrupt(KeyboardInterrupt())
                         self._interrupted = False
                         break
 
