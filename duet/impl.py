@@ -454,16 +454,19 @@ class Scheduler:
     def _get_ready_tasks(self) -> List[Task]:
         while True:
             if self._interrupted:
-                # Deliver the KeyboardInterrupt to a task that accepts it. Tasks may
-                # be temporarily uninterruptible, e.g. a scope's main task while it
-                # waits for its tasks to finish after an error, or already have an
-                # interrupt pending. If no task accepts it, leave the signal pending
-                # for a later tick.
-                for task in self.active_tasks:
-                    if task.can_interrupt:
-                        task.interrupt(KeyboardInterrupt())
-                        self._interrupted = False
-                        break
+                # Deliver the KeyboardInterrupt to a root task (main_task is None)
+                # first so background tasks unwind via ScopeExit and cannot absorb
+                # Ctrl-C. Fall back to other active tasks if no root task can accept
+                # it (e.g. while waiting uninterruptibly for hung cleanup). If no
+                # task accepts it, leave the signal pending for a later tick.
+                target = next(
+                    (t for t in self.active_tasks if t.main_task is None and t.can_interrupt), None
+                )
+                if target is None:
+                    target = next((t for t in self.active_tasks if t.can_interrupt), None)
+                if target is not None:
+                    target.interrupt(KeyboardInterrupt())
+                    self._interrupted = False
 
             deadline = self.get_next_deadline()
             if deadline is None:
