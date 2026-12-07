@@ -354,10 +354,10 @@ async def new_scope(
           background tasks running.
         - `KeyboardInterrupt`: On the main thread, Ctrl-C while executing task
           code raises `KeyboardInterrupt` immediately as usual; while waiting at
-          an `await`, it raises `KeyboardInterrupt` in an active task. If it
-          arrives while scopes are finishing background tasks during error
-          cleanup, it is preserved and delivered afterward (or raised when
-          `duet.run()` returns).
+          an `await`, it raises `KeyboardInterrupt` in the main task (falling
+          back to another active task if the main task is busy cleaning up). If
+          it arrives when no task can be interrupted, it is preserved and
+          delivered afterward (or raised when `duet.run()` returns).
         - Concurrent errors: A scope raises a single exception (not an
           `ExceptionGroup`), generally the first observed. An exception raised
           by the main block (or in `finally:`) takes precedence over a

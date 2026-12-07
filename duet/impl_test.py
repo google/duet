@@ -291,6 +291,17 @@ class MainTaskFirstSet(set[impl.Task]):
         return iter(sorted(super().__iter__(), key=lambda task: task is not self._first))
 
 
+class MainTaskLastSet(set[impl.Task]):
+    """Set that yields `last` after the other tasks when iterated."""
+
+    def __init__(self, tasks: set[impl.Task], last: impl.Task) -> None:
+        super().__init__(tasks)
+        self._last = last
+
+    def __iter__(self) -> Iterator[impl.Task]:
+        return iter(sorted(super().__iter__(), key=lambda task: task is self._last))
+
+
 class TestScheduler:
     def test_sigint_interrupts_interruptible_task(self) -> None:
         """SIGINT is not dropped if the first active task is not interruptible."""
@@ -393,6 +404,102 @@ class TestScheduler:
         with pytest.raises(KeyboardInterrupt):
             duet.run(main)
         assert events == ["deferred"]
+
+    def test_sigint_prefers_root_task_over_background_tasks(self) -> None:
+        """Queued SIGINT interrupts the root task even when subtasks come first."""
+        child_errors: List[type] = []
+
+        async def main() -> None:
+            main_task = impl.current_task()
+            scheduler = main_task.scheduler
+            scheduler.active_tasks = MainTaskLastSet(scheduler.active_tasks, main_task)
+            child_started: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+            async def child() -> None:
+                child_started.set_result(None)
+                try:
+                    await duet.AwaitableFuture()
+                except BaseException as e:
+                    child_errors.append(type(e))
+                    raise
+
+            async with duet.new_scope() as scope:
+                scope.spawn(child)
+                await child_started
+                scheduler._interrupt(signal.SIGINT, None)
+                await duet.AwaitableFuture()
+
+        with pytest.raises(KeyboardInterrupt):
+            duet.run(main)
+        assert child_errors == [duet.ScopeExit]
+
+    def test_sigint_not_absorbed_by_background_task_catching_base_exception(self) -> None:
+        """A background task catching BaseException cannot swallow a queued SIGINT."""
+        caught: List[type] = []
+
+        async def main() -> None:
+            main_task = impl.current_task()
+            scheduler = main_task.scheduler
+            scheduler.active_tasks = MainTaskLastSet(scheduler.active_tasks, main_task)
+            child_started: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+
+            async def child() -> None:
+                child_started.set_result(None)
+                try:
+                    await duet.AwaitableFuture()
+                except BaseException as e:  # pylint: disable=broad-except
+                    # E.g. an executor wrapper storing exceptions on a future.
+                    caught.append(type(e))
+
+            async with duet.new_scope() as scope:
+                scope.spawn(child)
+                await child_started
+                scheduler._interrupt(signal.SIGINT, None)
+                await duet.AwaitableFuture()
+
+        with pytest.raises(KeyboardInterrupt):
+            duet.run(main)
+        assert caught == [duet.ScopeExit]
+
+    def test_sigint_falls_back_to_background_task_during_hung_cleanup(self) -> None:
+        """If the root task is uninterruptible in cleanup, SIGINT breaks out of a hung child."""
+        child_in_cleanup: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        cleanup_errors: List[type] = []
+
+        class Boom(Exception):
+            pass
+
+        async def main() -> None:
+            scheduler = impl.current_scheduler()
+
+            async def hung_child() -> None:
+                try:
+                    await duet.AwaitableFuture()
+                finally:
+                    child_in_cleanup.set_result(None)
+                    try:
+                        await duet.AwaitableFuture()
+                    except BaseException as e:
+                        cleanup_errors.append(type(e))
+                        raise
+
+            async def send_sigint() -> None:
+                await child_in_cleanup
+                scheduler._interrupt(signal.SIGINT, None)
+
+            async with duet.new_scope() as outer:
+                outer.spawn(send_sigint)
+                with pytest.raises(Boom):
+                    async with duet.new_scope() as inner:
+                        inner.spawn(hung_child)
+                        await duet.completed_future(None)
+                        raise Boom()
+                # Re-posted SIGINT is delivered once inner cleanup finishes.
+                await duet.AwaitableFuture()
+
+        with pytest.raises(KeyboardInterrupt):
+            duet.run(main)
+        assert cleanup_errors == [KeyboardInterrupt]
 
 
 class TestDeferredScopeExit:
