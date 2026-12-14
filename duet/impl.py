@@ -141,10 +141,23 @@ class Task(Generic[T]):
 
     def push_deadline(self, deadline: float, timeout_error: TimeoutError) -> None:
         if self._deadlines:
-            entry = self._deadlines[-1]
-            if entry.deadline < deadline:
-                deadline = entry.deadline
-                timeout_error = entry.timeout_error
+            # Once an enclosing deadline has fired, its TimeoutError may have been caught
+            # (e.g. by a retry loop), so copy it to end this new scope at once too. Don't
+            # copy while an elapsed enclosing deadline has yet to fire or an interrupt is
+            # pending: either one ends this scope at its next await anyway, and this scope
+            # then keeps its own deadline in case that error is caught.
+            now = self.scheduler.time()
+            elapsed = [entry for entry in self._deadlines if entry.deadline <= now]
+            if (
+                elapsed
+                and not any(entry.valid for entry in elapsed)
+                and self._interrupt is None
+                and not self._deferred_interrupts
+            ):
+                entry = min(elapsed)
+                if entry.deadline < deadline:
+                    deadline = entry.deadline
+                    timeout_error = entry.timeout_error
         entry = DeadlineEntry(self, deadline, timeout_error)
         self.scheduler.add_deadline(entry)
         self._deadlines.append(entry)
