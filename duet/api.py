@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from __future__ import annotations
+
 import abc
 import collections
 import contextlib
@@ -23,12 +25,17 @@ from typing import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Concatenate,
     Deque,
     Dict,
     List,
     Optional,
+    overload,
+    ParamSpec,
+    Protocol,
     Set,
     Tuple,
+    TYPE_CHECKING,
     TypeVar,
 )
 
@@ -44,18 +51,25 @@ from duet.futuretools import AwaitableFuture
 T = TypeVar("T")
 U = TypeVar("U")
 
+P = ParamSpec("P")
+P1 = ParamSpec("P1")
+
+Slf = TypeVar("Slf")
+R = TypeVar("R", covariant=True)
+R1 = TypeVar("R1", covariant=True)
+
 
 class ScopeExit(BaseException):
     """Raised in tasks when their scope is exiting due to an error."""
 
 
-def run(func: Callable[..., Awaitable[T]], *args, **kwds) -> T:
+def run(func: Callable[P, Awaitable[T]], *args: P.args, **kwargs: P.kwargs) -> T:
     """Run an async function to completion.
 
     Args:
         func: The async function to run.
         *args: Positional arguments to pass to func.
-        **kwds: Keyword arguments to pass to func.
+        **kwargs: Keyword arguments to pass to func.
 
     Returns:
         The final result of the async function.
@@ -63,7 +77,7 @@ def run(func: Callable[..., Awaitable[T]], *args, **kwds) -> T:
     scheduler = impl.Scheduler()
     scheduler.init_signals()
     try:
-        main_task = scheduler.spawn(func(*args, **kwds))
+        main_task = scheduler.spawn(func(*args, **kwargs))
         try:
             while scheduler.active_tasks:
                 scheduler.tick()
@@ -84,7 +98,32 @@ def run(func: Callable[..., Awaitable[T]], *args, **kwds) -> T:
         scheduler.cleanup_signals()
 
 
-def sync(f: Callable[..., Awaitable[T]]) -> Callable[..., T]:
+if TYPE_CHECKING:
+
+    class _SyncCallable(Protocol[P, R]):
+        def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R: ...
+
+    class SyncDeco(Protocol[P, R]):
+        """Descriptor protocol returned by `duet.sync` for functions and methods."""
+
+        def __call__(self, *args: P.args, **kwargs: P.kwargs) -> R: ...
+
+        @overload
+        def __get__(self, obj: None, owner: type[Any] | None = None, /) -> SyncDeco[P, R]: ...
+
+        # Annotate `self` with `_SyncCallable` (where `P` is contravariant) rather than
+        # `SyncDeco` (where `P` is invariant via `__get__`), so methods with a normal
+        # positional-or-keyword `self` parameter match `Concatenate[Slf, P1]`.
+        @overload
+        def __get__(
+            self: _SyncCallable[Concatenate[Slf, P1], R1],
+            obj: Slf,
+            owner: type[Any] | None = None,
+            /,
+        ) -> Callable[P1, R1]: ...
+
+
+def sync(f: Callable[P, Awaitable[R]]) -> SyncDeco[P, R]:
     """Decorator that adds a sync version of async function or method."""
     if isinstance(f, classmethod):
         raise TypeError(f"duet.sync cannot be applied to classmethod {f.__func__}")
@@ -125,7 +164,7 @@ def sync(f: Callable[..., Awaitable[T]]) -> Callable[..., T]:
         def wrapped(*args, **kw):
             return run(f, *args, **kw)
 
-    return wrapped
+    return wrapped  # type: ignore[return-value]
 
 
 def awaitable(value):
@@ -514,15 +553,17 @@ class Scope:
             return
         self._main_task.interrupt(self._cancelled_error)
 
-    def spawn(self, func: Callable[..., Awaitable[Any]], *args, **kwds) -> None:
+    def spawn(self, func: Callable[P, Awaitable[Any]], *args: P.args, **kwargs: P.kwargs) -> None:
         """Starts a background task that will run the given function."""
-        task = self._scheduler.spawn(self._run(func, *args, **kwds), main_task=self._main_task)
+        task = self._scheduler.spawn(self._run(func, *args, **kwargs), main_task=self._main_task)
         self._tasks.add(task)
 
-    async def _run(self, func: Callable[..., Awaitable[Any]], *args, **kwds) -> None:
+    async def _run(
+        self, func: Callable[P, Awaitable[Any]], *args: P.args, **kwargs: P.kwargs
+    ) -> None:
         task = impl.current_task()
         try:
-            await func(*args, **kwds)
+            await func(*args, **kwargs)
         except Exception as e:
             if self._error is None:
                 self._error = e
@@ -665,9 +706,9 @@ class LimitedScope(abc.ABC):
     def limiter(self) -> Limiter:
         pass
 
-    def spawn(self, func: Callable[..., Awaitable[Any]], *args, **kwds) -> None:
+    def spawn(self, func: Callable[P, Awaitable[Any]], *args: P.args, **kwargs: P.kwargs) -> None:
         """Starts a background task that will run the given function."""
-        self.scope.spawn(func, *args, **kwds)
+        self.scope.spawn(func, *args, **kwargs)
 
     async def pmap_async(
         self, func: Callable[[T], Awaitable[U]], iterable: AnyIterable[T]
