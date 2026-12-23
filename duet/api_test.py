@@ -1206,6 +1206,83 @@ class TestScope:
             assert len(payload_refs) == 1
             assert payload_refs[0]() is None
 
+    def test_nested_scope_keeps_own_deadline_after_outer_timeout_is_caught(self) -> None:
+        """A nested scope still times out after an outer TimeoutError is caught in it."""
+
+        async def main() -> None:
+            async with duet.new_scope(timeout=0.05) as outer:
+                async with duet.new_scope(timeout=1.0) as inner:
+                    with pytest.raises(TimeoutError) as first:
+                        await duet.AwaitableFuture()  # The outer deadline fires first.
+                    assert first.value is outer._timeout_error
+                    with pytest.raises(TimeoutError) as second:
+                        await duet.sleep(1)  # Once elapsed, it ends new scopes at once.
+                    assert second.value is outer._timeout_error
+                    with pytest.raises(TimeoutError) as third:
+                        await duet.AwaitableFuture()  # Then the nested deadline fires.
+                    assert third.value is inner._timeout_error
+
+        assert run_with_hang_guard(main) == []
+
+    def test_nested_scope_keeps_own_deadline_if_outer_deadline_passes_before_it(self) -> None:
+        """A nested scope keeps its own deadline if an outer one passed but hasn't fired."""
+
+        async def main() -> None:
+            async with duet.new_scope(timeout=0.05) as outer:
+                time.sleep(0.1)  # The outer deadline passes before the next await.
+                async with duet.new_scope(timeout=1.0) as inner:
+                    with pytest.raises(TimeoutError) as first:
+                        await duet.AwaitableFuture()
+                    assert first.value is outer._timeout_error
+                    with pytest.raises(TimeoutError) as second:
+                        await duet.AwaitableFuture()
+                    assert second.value is inner._timeout_error
+
+        assert run_with_hang_guard(main) == []
+
+    @pytest.mark.parametrize("same_deadline", [True, False])
+    def test_nested_timeouts_elapsing_together_are_each_raised_once(
+        self, same_deadline: bool
+    ) -> None:
+        """Nested scopes whose deadlines elapse together each raise their TimeoutError once."""
+
+        async def main() -> None:
+            deadline = time.time() + 0.05
+            outer_deadline = deadline if same_deadline else deadline + 0.01
+            async with duet.new_scope(deadline=outer_deadline) as outer:
+                async with duet.new_scope(deadline=deadline) as inner:
+                    time.sleep(0.1)  # Both deadlines pass before the next await.
+                    with pytest.raises(TimeoutError) as first:
+                        await duet.AwaitableFuture()
+                    with pytest.raises(TimeoutError) as second:
+                        await duet.sleep(1)  # Ends at once, with the other TimeoutError.
+                    assert {first.value, second.value} == {
+                        outer._timeout_error,
+                        inner._timeout_error,
+                    }
+
+        assert run_with_hang_guard(main) == []  # Neither TimeoutError is raised again.
+
+    def test_new_scope_in_expired_scope_times_out(self) -> None:
+        """A scope entered after an enclosing deadline elapsed times out at once.
+
+        The enclosing scope's TimeoutError may have been caught, e.g. by a retry
+        loop that catches Exception; its deadline must still bound the loop.
+        """
+
+        async def main() -> None:
+            async with duet.timeout_scope(0.05):
+                try:
+                    await duet.AwaitableFuture()
+                except TimeoutError:
+                    pass
+                await duet.sleep(1)
+
+        start = time.time()
+        with pytest.raises(TimeoutError):
+            duet.run(main)
+        assert time.time() - start < 0.9
+
     def test_cancel_from_own_block(self) -> None:
         """A scope cancelled from its own block raises CancelledError at the next await."""
         future: duet.AwaitableFuture[None] = duet.AwaitableFuture()
