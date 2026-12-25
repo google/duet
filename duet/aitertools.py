@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import collections
+import threading
 from typing import (
     AsyncIterable,
     AsyncIterator,
@@ -74,43 +75,62 @@ class AsyncCollector(Generic[T]):
     """
 
     def __init__(self) -> None:
+        self._lock = threading.Lock()
         self._buffer: Deque[T] = collections.deque()
         self._waiter: Optional[futuretools.AwaitableFuture[None]] = None
         self._done: bool = False
         self._error: Optional[Exception] = None
 
     def add(self, value: T) -> None:
-        if self._done:
-            raise RuntimeError("already done.")
-        self._buffer.append(value)
-        if self._waiter:
-            self._waiter.try_set_result(None)
+        with self._lock:
+            if self._done:
+                raise RuntimeError("already done.")
+            self._buffer.append(value)
+            waiter = self._waiter
+        if waiter is not None:
+            waiter.try_set_result(None)
 
     def done(self) -> None:
-        if self._done:
-            raise RuntimeError("already done.")
-        self._done = True
-        if self._waiter:
-            self._waiter.try_set_result(None)
+        with self._lock:
+            if self._done:
+                raise RuntimeError("already done.")
+            self._done = True
+            waiter = self._waiter
+        if waiter is not None:
+            waiter.try_set_result(None)
 
     def error(self, error: Exception) -> None:
-        if self._done:
-            raise RuntimeError("already done.")
-        self._done = True
-        self._error = error
-        if self._waiter:
-            self._waiter.try_set_result(None)
+        with self._lock:
+            if self._done:
+                raise RuntimeError("already done.")
+            self._error = error
+            self._done = True
+            waiter = self._waiter
+        if waiter is not None:
+            waiter.try_set_result(None)
 
     def __aiter__(self) -> AsyncIterator[T]:
         return self
 
     async def __anext__(self) -> T:
-        if not self._done and not self._buffer:
-            self._waiter = futuretools.AwaitableFuture()
-            await self._waiter
-            self._waiter = None
-        if self._buffer:
-            return self._buffer.popleft()
-        if self._error:
-            raise self._error
-        raise StopAsyncIteration()
+        while True:
+            with self._lock:
+                if self._buffer:
+                    return self._buffer.popleft()
+                if self._done:
+                    if self._error:
+                        raise self._error
+                    raise StopAsyncIteration()
+
+            waiter: futuretools.AwaitableFuture[None] = futuretools.AwaitableFuture()
+            with self._lock:
+                # A producer may have added a value or finished while the
+                # waiter was being created. Recheck before publishing it.
+                if self._done or self._buffer:
+                    continue
+                self._waiter = waiter
+            try:
+                await waiter
+            finally:
+                with self._lock:
+                    self._waiter = None
