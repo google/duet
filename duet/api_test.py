@@ -348,6 +348,30 @@ class TestLimiter:
         assert acquired == sorted(acquired)
 
     @duet.sync
+    async def test_reacquire_does_not_exceed_capacity(self) -> None:
+        """Check that a released slot goes to the waiter, not to a task that acquires first."""
+        limiter = duet.Limiter(1)
+        active = 0
+        acquired = []
+
+        async def func(i: int) -> None:
+            nonlocal active
+            for _ in range(3):
+                async with limiter:
+                    active += 1
+                    assert active == 1
+                    acquired.append(i)
+                    await duet.completed_future(None)
+                    active -= 1
+
+        async with duet.new_scope() as scope:
+            for i in range(2):
+                scope.spawn(func, i)
+
+        assert acquired == [0, 1, 0, 1, 0, 1]
+        assert limiter.is_available()
+
+    @duet.sync
     async def test_resize_capacity(self) -> None:
         """Check that resizing correctly lets running tasks complete."""
         limiter = duet.Limiter(3)
