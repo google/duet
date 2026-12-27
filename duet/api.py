@@ -623,12 +623,11 @@ class Limiter:
                 if not f.cancel():
                     # Another _release call set our future, i.e. handed us its
                     # slot, but we were then interrupted. Call _release to pass
-                    # the slot on to another waiter, after incrementing the
-                    # count since _release will decrement it.
-                    self._count += 1
+                    # the slot on to another waiter.
                     self._release()
                 raise
-        self._count += 1
+        else:
+            self._count += 1
 
     async def acquire(self) -> "Slot":
         await self.__aenter__()
@@ -638,12 +637,13 @@ class Limiter:
         self._release()
 
     def _release(self) -> None:
-        self._count -= 1
-        # Release the first waiter that has not yet been cancelled.
+        # Hand our slot to the first waiter that has not yet been cancelled. The
+        # slot stays counted so no one else can take it before the waiter runs.
         while self._waiters:
             f = self._waiters.popleft()
             if f.try_set_result(None):
-                break
+                return
+        self._count -= 1
         if self._available_waiters:
             for f in self._available_waiters:
                 f.try_set_result(None)
