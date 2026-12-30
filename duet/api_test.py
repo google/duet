@@ -231,6 +231,18 @@ class TestRun:
         assert log == [duet.ScopeExit]
 
 
+@duet.sync
+async def test_azip_no_iterables():
+    with pytest.raises(StopAsyncIteration):
+        await anext(duet.azip())
+
+
+@duet.sync
+async def test_azip_mixed_iterables():
+    pairs = duet.azip([1, 2, 3], duet.aiter("ab"))
+    assert [pair async for pair in pairs] == [(1, "a"), (2, "b")]
+
+
 class TestPmap:
     def test_ordering(self):
         """pmap results are in order, even if funcs finish out of order."""

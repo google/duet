@@ -50,6 +50,8 @@ async def aiter(iterable: AnyIterable[T]) -> AsyncIterator[T]:
 
 
 async def azip(*iterables: AnyIterable) -> AsyncIterator[Tuple]:
+    if not iterables:
+        return
     iters = [aiter(iterable) for iterable in iterables]
     while True:
         values = []
