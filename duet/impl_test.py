@@ -24,11 +24,11 @@ import duet.impl as impl
 
 
 class CompleteOnFlush(duet.BufferedFuture):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
         self.flushed = False
 
-    def flush(self):
+    def flush(self) -> None:
         self.flushed = True
         self.set_result(None)
 
@@ -45,7 +45,7 @@ def make_task(future: duet.AwaitableFuture) -> impl.Task:
 
 
 class TestReadySet:
-    def test_get_all_returns_all_ready_tasks(self):
+    def test_get_all_returns_all_ready_tasks(self) -> None:
         task1 = make_task(duet.completed_future(None))
         task2 = make_task(duet.completed_future(None))
         task3 = make_task(duet.AwaitableFuture())
@@ -58,7 +58,7 @@ class TestReadySet:
         tasks = rs.get_all()
         assert tasks == [task1, task2, task4]
 
-    def test_task_added_at_most_once(self):
+    def test_task_added_at_most_once(self) -> None:
         task = make_task(duet.completed_future(None))
         rs = impl.ReadySet()
         rs.register(task)
@@ -66,7 +66,7 @@ class TestReadySet:
         tasks = rs.get_all()
         assert tasks == [task]
 
-    def test_futures_flushed_if_no_task_ready(self):
+    def test_futures_flushed_if_no_task_ready(self) -> None:
         future = CompleteOnFlush()
         task = make_task(future)
         rs = impl.ReadySet()
@@ -75,7 +75,7 @@ class TestReadySet:
         assert tasks == [task]
         assert future.flushed
 
-    def test_futures_not_flushed_if_tasks_ready(self):
+    def test_futures_not_flushed_if_tasks_ready(self) -> None:
         future = CompleteOnFlush()
         task1 = make_task(future)
         task2 = make_task(duet.completed_future(None))

@@ -25,12 +25,12 @@ except ImportError:
     grpc = None
 
 
-def test_awaitable_future():
+def test_awaitable_future() -> None:
     assert isinstance(duet.awaitable(Future()), duet.AwaitableFuture)
 
 
-def test_awaitable_future_propagates_cancellation():
-    f = Future()
+def test_awaitable_future_propagates_cancellation() -> None:
+    f: Future[None] = Future()
     awaitable = duet.AwaitableFuture.wrap(f)
 
     awaitable.cancel()
@@ -39,7 +39,7 @@ def test_awaitable_future_propagates_cancellation():
 
 
 @pytest.mark.skipif(grpc is None, reason="only run if grpc is installed")
-def test_awaitable_grpc_future():
+def test_awaitable_grpc_future() -> None:
     class ConcreteGrpcFuture(grpc.Future):
         def cancel(self) -> bool:
             return True
@@ -56,13 +56,13 @@ def test_awaitable_grpc_future():
         def result(self, timeout: Optional[int] = None) -> Any:
             return 1234
 
-        def exception(self, timeout=None) -> Optional[BaseException]:
+        def exception(self, timeout: Optional[int] = None) -> Optional[BaseException]:
             return None
 
         def add_done_callback(self, fn: Callable[[Any], Any]) -> None:
             pass
 
-        def traceback(self, timeout=None):
+        def traceback(self, timeout: Optional[int] = None) -> None:
             pass
 
     assert isinstance(duet.awaitable(ConcreteGrpcFuture()), duet.AwaitableFuture)

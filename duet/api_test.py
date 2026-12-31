@@ -31,12 +31,12 @@ import duet
 import duet.impl as impl
 
 
-async def mul(a, b):
+async def mul(a: int, b: int) -> int:
     await duet.completed_future(None)
     return a * b
 
 
-async def add(a, b):
+async def add(a: int, b: int) -> int:
     await duet.completed_future(None)
     return a + b
 
@@ -45,12 +45,12 @@ class Fail(Exception):
     pass
 
 
-async def fail_after_await():
+async def fail_after_await() -> None:
     await duet.completed_future(None)
     raise Fail()
 
 
-async def fail_before_await():
+async def fail_before_await() -> None:
     raise Fail()
 
 
@@ -82,16 +82,16 @@ def run_with_hang_guard(
 
 
 class TestAwaitableFunc:
-    def test_wrap_async_func(self):
-        async def async_func(a, b):
+    def test_wrap_async_func(self) -> None:
+        async def async_func(a: int, b: int) -> int:
             await duet.completed_future(None)
             return a + b
 
         assert duet.awaitable_func(async_func) is async_func
         assert duet.run(async_func, 1, 2) == 3
 
-    def test_wrap_sync_func(self):
-        def sync_func(a, b):
+    def test_wrap_sync_func(self) -> None:
+        def sync_func(a: int, b: int) -> int:
             return a + b
 
         wrapped = duet.awaitable_func(sync_func)
@@ -101,23 +101,23 @@ class TestAwaitableFunc:
 
 
 class TestRun:
-    def test_future(self):
-        def func(value):
+    def test_future(self) -> None:
+        def func(value: int) -> duet.AwaitableFuture[int]:
             return duet.completed_future(value * 2)
 
         assert duet.run(func, 1) == 2
 
-    def test_function(self):
-        async def func(value):
+    def test_function(self) -> None:
+        async def func(value: int) -> int:
             value = await duet.completed_future(value * 2)
             return value * 3
 
         assert duet.run(func, 1) == 2 * 3
 
-    def test_function_returning_none(self):
+    def test_function_returning_none(self) -> None:
         side_effects = []
 
-        async def func(value):
+        async def func(value: int) -> None:
             value = await duet.completed_future(value * 2)
             value = await duet.completed_future(value * 3)
             side_effects.append(value)
@@ -125,25 +125,26 @@ class TestRun:
         assert duet.run(func, 1) is None
         assert side_effects == [2 * 3]  # make sure func ran to completion
 
-    def test_nested_functions(self):
-        async def func(value):
+    def test_nested_functions(self) -> None:
+        async def func(value: int) -> int:
             value = await sub_func(value * 2)
             return value * 3
 
-        async def sub_func(value):
+        async def sub_func(value: int) -> int:
             value = await duet.completed_future(value * 5)
             return value * 7
 
         assert duet.run(func, 1) == 2 * 3 * 5 * 7
 
-    def test_nested_functions_returning_none(self):
+    def test_nested_functions_returning_none(self) -> None:
         side_effects = []
 
-        async def func(value):
-            value2 = await sub_func(value * 2)
+        async def func(value: int) -> Tuple[int, None]:
+            # Exercise the actual None result of an async function.
+            value2 = await sub_func(value * 2)  # type: ignore[func-returns-value]
             return value * 3, value2
 
-        async def sub_func(value):
+        async def sub_func(value: int) -> None:
             value = await duet.completed_future(value * 5)
             value = await duet.completed_future(value * 7)
             side_effects.append(value)
@@ -151,8 +152,8 @@ class TestRun:
         assert duet.run(func, 1) == (3, None)
         assert side_effects == [2 * 5 * 7]
 
-    def test_failed_future(self):
-        async def func(value):
+    def test_failed_future(self) -> None:
+        async def func(value: int) -> int:
             try:
                 await duet.failed_future(Exception())
                 return value * 2
@@ -161,17 +162,17 @@ class TestRun:
 
         assert duet.run(func, 1) == 3
 
-    def test_failed_nested_generator(self):
+    def test_failed_nested_generator(self) -> None:
         side_effects = []
 
-        async def func(value):
+        async def func(value: int) -> int:
             try:
                 await sub_func(value * 2)
                 return value * 3
             except Exception:
                 return value * 5
 
-        async def sub_func(value):
+        async def sub_func(value: int) -> None:
             await duet.failed_future(Exception())
             side_effects.append(value * 7)
 
@@ -179,14 +180,14 @@ class TestRun:
         assert side_effects == []
 
     @pytest.mark.parametrize("fail_func", fail_funcs)
-    def test_failure_propagates(self, fail_func):
+    def test_failure_propagates(self, fail_func: Callable[[], Awaitable[None]]) -> None:
         with pytest.raises(Fail):
             duet.run(fail_func)
 
-    def test_await_non_future(self):
-        async def func():
+    def test_await_non_future(self) -> None:
+        async def func() -> str:
             with pytest.raises(TypeError):
-                await None
+                await None  # type: ignore[misc]  # Intentional invalid await.
             return "ok"
 
         assert duet.run(func) == "ok"
@@ -232,11 +233,11 @@ class TestRun:
 
 
 class TestPmap:
-    def test_ordering(self):
+    def test_ordering(self) -> None:
         """pmap results are in order, even if funcs finish out of order."""
         finished = []
 
-        async def func(value):
+        async def func(value: int) -> int:
             iterations = 10 - value
             for i in range(iterations):
                 await duet.completed_future(i)
@@ -248,8 +249,8 @@ class TestPmap:
         assert finished == list(reversed(range(10)))
 
     @pytest.mark.parametrize("limit", [3, 10, None])
-    def test_failure(self, limit):
-        async def foo(i):
+    def test_failure(self, limit: int | None) -> None:
+        async def foo(i: int) -> int:
             if i == 7:
                 raise ValueError("I do not like 7 :-(")
             return 7 * i
@@ -259,11 +260,11 @@ class TestPmap:
 
 
 class TestPstarmap:
-    def test_ordering(self):
+    def test_ordering(self) -> None:
         """pstarmap results are in order, even if funcs finish out of order."""
         finished = []
 
-        async def func(a, b):
+        async def func(a: int, b: int) -> int:
             value = 5 * a + b
             iterations = 10 - value
             for i in range(iterations):
@@ -279,11 +280,11 @@ class TestPstarmap:
 
 class TestPmapAsync:
     @duet.sync
-    async def test_ordering(self):
+    async def test_ordering(self) -> None:
         """pmap_async results in order, even if funcs finish out of order."""
         finished = []
 
-        async def func(value):
+        async def func(value: int) -> int:
             iterations = 10 - value
             for i in range(iterations):
                 await duet.completed_future(i)
@@ -295,10 +296,10 @@ class TestPmapAsync:
         assert finished == list(reversed(range(10)))
 
     @duet.sync
-    async def test_laziness(self):
-        live = set()
+    async def test_laziness(self) -> None:
+        live: set[int] = set()
 
-        async def func(i):
+        async def func(i: int) -> int:
             num_live = len(live)
             live.add(i)
             await duet.completed_future(i)
@@ -311,11 +312,11 @@ class TestPmapAsync:
 
 class TestPstarmapAsync:
     @duet.sync
-    async def test_ordering(self):
+    async def test_ordering(self) -> None:
         """pstarmap_async results in order, even if funcs finish out of order."""
         finished = []
 
-        async def func(a, b):
+        async def func(a: int, b: int) -> int:
             value = 5 * a + b
             iterations = 10 - value
             for i in range(iterations):
@@ -331,12 +332,12 @@ class TestPstarmapAsync:
 
 class TestLimiter:
     @duet.sync
-    async def test_ordering(self):
+    async def test_ordering(self) -> None:
         """Check that waiting coroutines acquire limiter in order."""
         limiter = duet.Limiter(1)
         acquired = []
 
-        async def func(i):
+        async def func(i: int) -> None:
             async with limiter:
                 acquired.append(i)
                 await duet.completed_future(None)
@@ -372,7 +373,7 @@ class TestLimiter:
                 dones.append(done)
                 unlocks.append(unlock)
 
-                async def func():
+                async def func() -> None:
                     async with limiter:
                         acq.set_result(None)
                         await unlock
@@ -567,14 +568,14 @@ class TestLimiter:
 
 
 @duet.sync
-async def test_sleep():
+async def test_sleep() -> None:
     start = time.time()
     await duet.sleep(0.5)
     assert abs((time.time() - start) - 0.5) < 0.3
 
 
 @duet.sync
-async def test_sleep_with_timeout():
+async def test_sleep_with_timeout() -> None:
     start = time.time()
     with pytest.raises(TimeoutError):
         async with duet.timeout_scope(0.5):
@@ -584,7 +585,7 @@ async def test_sleep_with_timeout():
 
 @pytest.mark.xfail(sys.platform == "darwin", reason="MacOS is slow in github CI")
 @duet.sync
-async def test_repeated_sleep():
+async def test_repeated_sleep() -> None:
     start = time.time()
     for _ in range(5):
         await duet.sleep(0.1)
@@ -592,7 +593,7 @@ async def test_repeated_sleep():
 
 
 @duet.sync
-async def test_repeated_sleep_with_timeout():
+async def test_repeated_sleep_with_timeout() -> None:
     start = time.time()
     with pytest.raises(TimeoutError):
         async with duet.timeout_scope(0.5):
@@ -603,10 +604,10 @@ async def test_repeated_sleep_with_timeout():
 
 class TestScope:
     @duet.sync
-    async def test_run_all(self):
+    async def test_run_all(self) -> None:
         results = {}
 
-        async def func(a, b):
+        async def func(a: int, b: int) -> None:
             results[a, b] = await mul(a, b)
 
         async with duet.new_scope() as scope:
@@ -617,7 +618,7 @@ class TestScope:
 
     @pytest.mark.parametrize("fail_func", fail_funcs)
     @duet.sync
-    async def test_failure_in_spawned_task(self, fail_func):
+    async def test_failure_in_spawned_task(self, fail_func: Callable[[], Awaitable[None]]) -> None:
         after_fail = False
         with pytest.raises(Fail):
             async with duet.new_scope() as scope:
@@ -628,7 +629,7 @@ class TestScope:
         assert after_fail
 
     @duet.sync
-    async def test_sync_failure_in_main_task(self):
+    async def test_sync_failure_in_main_task(self) -> None:
         # pylint: disable=unreachable
         after_await = False
         with pytest.raises(Fail):
@@ -640,7 +641,7 @@ class TestScope:
         # pyline: enable=unreachable
 
     @duet.sync
-    async def test_async_failure_in_main_task(self):
+    async def test_async_failure_in_main_task(self) -> None:
         after_await = False
         with pytest.raises(Fail):
             async with duet.new_scope() as scope:
@@ -924,8 +925,8 @@ class TestScope:
             duet.run(main)
 
     @duet.sync
-    async def test_timeout(self):
-        future = duet.AwaitableFuture()
+    async def test_timeout(self) -> None:
+        future: duet.AwaitableFuture[None] = duet.AwaitableFuture()
         start = time.time()
         with pytest.raises(TimeoutError):
             async with duet.timeout_scope(0.5):
@@ -934,8 +935,8 @@ class TestScope:
         assert future.cancelled()
 
     @duet.sync
-    async def test_deadline(self):
-        future = duet.AwaitableFuture()
+    async def test_deadline(self) -> None:
+        future: duet.AwaitableFuture[None] = duet.AwaitableFuture()
         start = time.time()
         with pytest.raises(TimeoutError):
             async with duet.deadline_scope(time.time() + 0.5):
@@ -944,7 +945,7 @@ class TestScope:
         assert future.cancelled()
 
     @duet.sync
-    async def test_timeout_completes_within_timeout(self):
+    async def test_timeout_completes_within_timeout(self) -> None:
         with concurrent.futures.ThreadPoolExecutor() as executor:
             start = time.time()
             async with duet.timeout_scope(10):
@@ -953,13 +954,13 @@ class TestScope:
             assert abs((time.time() - start) - 0.5) < 0.2
 
     @duet.sync
-    async def test_scope_timeout_cancels_all_subtasks(self):
+    async def test_scope_timeout_cancels_all_subtasks(self) -> None:
         futures = []
         task_errors = []
 
-        async def task():
+        async def task() -> None:
             try:
-                f = duet.AwaitableFuture()
+                f: duet.AwaitableFuture[None] = duet.AwaitableFuture()
                 futures.append(f)
                 await f
             except BaseException as e:
@@ -1072,17 +1073,17 @@ class TestScope:
         assert caught == [duet.ScopeExit]
 
     @duet.sync
-    async def test_cancel(self):
-        task_future = duet.AwaitableFuture()
-        scope_future = duet.AwaitableFuture()
+    async def test_cancel(self) -> None:
+        task_future: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        scope_future: duet.AwaitableFuture[duet.Scope] = duet.AwaitableFuture()
 
-        async def main_task():
+        async def main_task() -> None:
             with pytest.raises(duet.CancelledError):
                 async with duet.new_scope() as scope:
                     scope_future.set_result(scope)
                     await task_future
 
-        async def cancel_task():
+        async def cancel_task() -> None:
             scope = await scope_future
             scope.cancel()
 
@@ -1805,17 +1806,17 @@ class TestScope:
     sys.version_info >= (3, 8), reason="inapplicable for python 3.8+ (can be removed)"
 )
 @duet.sync
-async def test_multiple_calls_to_future_set_result():
+async def test_multiple_calls_to_future_set_result() -> None:
     """This checks a scenario that caused deadlocks in earlier versions."""
 
-    async def set_results(*fs):
+    async def set_results(*fs: duet.AwaitableFuture[None]) -> None:
         for f in fs:
             await duet.completed_future(None)
             f.set_result(None)
 
     async with duet.new_scope() as scope:
-        f0 = duet.AwaitableFuture()
-        f1 = duet.AwaitableFuture()
+        f0: duet.AwaitableFuture[None] = duet.AwaitableFuture()
+        f1: duet.AwaitableFuture[None] = duet.AwaitableFuture()
 
         scope.spawn(set_results, f0)
         await f0
@@ -1831,7 +1832,7 @@ async def test_multiple_calls_to_future_set_result():
 
 
 class TestSync:
-    def test_sync_on_overridden_method(self):
+    def test_sync_on_overridden_method(self) -> None:
         class Foo:
             async def foo_async(self, a: int) -> int:
                 return a * 2
@@ -1842,10 +1843,11 @@ class TestSync:
             async def foo_async(self, a: int) -> int:
                 return a * 3
 
-        assert Foo().foo(5) == 10
-        assert Bar().foo(5) == 15
+        # Mypy 1.5 cannot infer the bound descriptor ParamSpec.
+        assert Foo().foo(5) == 10  # type: ignore[arg-type]
+        assert Bar().foo(5) == 15  # type: ignore[arg-type]
 
-    def test_sync_on_abstract_method(self):
+    def test_sync_on_abstract_method(self) -> None:
         class Foo(abc.ABC):
             @abc.abstractmethod
             async def foo_async(self, a: int) -> int:
@@ -1858,10 +1860,11 @@ class TestSync:
                 return a * 3
 
         with pytest.raises(TypeError, match="Can't instantiate abstract class Foo.*foo_async"):
-            _ = Foo()
-        assert Bar().foo(5) == 15
+            _ = Foo()  # type: ignore[abstract]  # Intentional invalid instantiation.
+        # Mypy 1.5 cannot infer the bound descriptor ParamSpec.
+        assert Bar().foo(5) == 15  # type: ignore[arg-type]
 
-    def test_sync_on_classmethod(self):
+    def test_sync_on_classmethod(self) -> None:
         with pytest.raises(TypeError, match="duet.sync cannot be applied to classmethod"):
 
             class _Foo:
@@ -1878,8 +1881,8 @@ _C: contextvars.ContextVar[str] = contextvars.ContextVar("C")
 
 
 class TestContextVars:
-    def test_context_vars_inherited_by_main_coroutine(self):
-        async def func():
+    def test_context_vars_inherited_by_main_coroutine(self) -> None:
+        async def func() -> str:
             await duet.completed_future(None)
             return _A.get()
 
@@ -1888,14 +1891,14 @@ class TestContextVars:
         _A.set("2")
         assert duet.run(func) == "2"
 
-    def test_context_vars_inherited_by_spawned_coroutine(self):
-        async def subfunc(results, i):
+    def test_context_vars_inherited_by_spawned_coroutine(self) -> None:
+        async def subfunc(results: dict[int, dict[str, str]], i: int) -> None:
             _C.set(f"local{i}")
             await duet.sleep(0.3 - 0.1 * i)
             results[i] = {"A": _A.get(), "B": _B.get(), "C": _C.get()}
 
-        async def func():
-            results = {}
+        async def func() -> dict[int, dict[str, str]]:
+            results: dict[int, dict[str, str]] = {}
             async with duet.new_scope() as scope:
                 for i in range(3):
                     _B.set(f"inner{i}")
